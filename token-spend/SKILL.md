@@ -1,6 +1,6 @@
 ---
 name: token-spend
-description: Find out what a Claude Code session and its helpers (subagents) cost at list price, and why, from the session's own records. Use when someone asks what a session or a day cost, why usage limits run out, how spend splits by model or helper, for an hourly spend check with limits, or for a page that explains an expensive day.
+description: Find out what a Claude Code session and its helpers (subagents) cost at list price, and why, from the session's own records. Use when someone asks what a session or a day cost, why usage limits run out, how spend splits by model or helper, for a recurring check across every session on the machine, or for a page that explains an expensive day.
 ---
 
 # Token spend
@@ -14,7 +14,8 @@ the short description it was started with. Fees charged per search (web search) 
 S=~/.claude/skills/token-spend/scripts/token_spend.py
 python3 $S                                   # this session, the last 24 hours
 python3 $S --hours 1                         # this session, the last hour
-python3 $S --all --hours 1                   # every session on this machine, one line each: the hourly check
+python3 $S --all --hours 24                  # every session on this machine, with its findings: the check
+python3 $S --watch                           # wait until another session has worked: an hour at least, a day at most
 python3 $S --session <id> --since 2026-01-05 --until 2026-01-06 --zone America/New_York \
   --repo ~/src/app --out /tmp/spend          # one day, dollars for each landed change, tables as JSON
 ```
@@ -50,28 +51,36 @@ A call counts as "loading again" when more than half of over 100,000 tokens had 
 not the conversation's first call, and it came longer after the conversation's last call than its cache lasts (5
 minutes, or an hour for a 1-hour cache). A helper that reads one huge file after a long wait can be counted too.
 
-## The hourly check
+## The recurring check
 
-1. Run it with `--all --hours 1`. Each line is one session: dollars, the share spent loading expired memories again,
-   helpers, the share of the helpers' cost on Opus or above, helpers past `--big`, the largest memory, the last call, and the session's id, folder and name. To reach
-   one, run `claude --resume <id>` in that folder, or message it from a session on the same machine. On a schedule:
-   `0 * * * * python3 ~/.claude/skills/token-spend/scripts/token_spend.py --all --hours 1 >> ~/token-spend.log 2>&1`.
-   The `new findings` column names what to act on: `reload` (15% or more of the session's cost), `large` (a helper
-   past `--big`), `opus` (half or more of the helpers' cost on Opus or above) and `memory` (the main chat past 400k
-   tokens). With `--told FILE`, findings told to a session in the last 3 hours are left out;
-   after a message arrived, record it with `--told FILE --sent <id>:<finding>,<finding>`. A session listed as idle with
-   an expired cache is not worth a message: reading it would load that whole memory again.
-2. Compare with the limits the person set: dollars an hour, helpers in an hour (the day table's count of those that
-   made a call, not how many ran at the same moment), the largest memory. If there are none, ask for them once, and
-   start low.
-3. **Over the dollars:** no new helper on the most expensive model until it is back under.
-4. **A helper over the memory limit:** at its next clean point it commits and pushes, writes down what is done, what is
-   proven, what is next and which traps it met, and stops. A fresh one goes on from that note.
-5. **Room left:** it goes to the next most important work.
-6. Tell the person one line: this hour against the last check's, and what you did about it.
+It runs once a day while the other sessions are idle, and at most once an hour while they work. Run it in a Claude Code
+session that does nothing else.
 
-Your own conversation counts too, and is often the dearest one in a quiet hour: join calls, and don't answer a
-notice that changes nothing.
+1. Run `--all --hours 24 --told ~/.config/token-spend/told.json`. After a watch, use the `--since` it printed in place
+   of `--hours 24`. Each line is one session: dollars, the share spent loading expired memories again, helpers, the
+   share of the helpers' cost on Opus or above, helpers past `--big`, the largest memory, the last call, and the
+   session's id, folder and name. `new findings` names what to act on:
+
+   | Finding | When | What to tell the session |
+   |---|---|---|
+   | `reload` | 15% or more of its cost went to loading expired memories again | give a helper work that ends within 5 minutes of its last step, or keep the long wait in the parent; start a fresh helper for a small question; a longer cache for sessions started later |
+   | `large` | a helper passed `--big` tokens | at 300,000 a helper commits, writes down what is done, what is proven, what is next and which traps it met, and stops; a fresh one goes on from that note |
+   | `opus` | half or more of the helpers' cost ran on Opus or above | start helpers that search, read, extract, run tests or summarize on Sonnet |
+
+2. Send each session with new findings one message with its shares and those fixes, and only those sessions: from a
+   session on the same machine, or with `claude --resume <id>` in its folder. If you can't reach one, give the person
+   its id and folder.
+3. After a message arrived, run `--told ~/.config/token-spend/told.json --sent <id>:<finding>,<finding>`. A finding
+   told in the last 3 hours is left out, and one told before that comes back only if the session's calls since then
+   still show it.
+4. Leave alone a session listed as idle with an expired cache: reading a message would load its whole memory again.
+5. Tell the person one line: the reload share, which sessions were told what, and which are idle. If they set limits
+   (dollars, or helpers that made a call in the window), say which were passed.
+6. Start the `--watch --since <time>` line that step 1 printed as a background command and end the turn. It waits an
+   hour, then looks every 30 minutes, and returns when another session has made a model call or a day has passed.
+   Go back to step 1 with the `--since` it printed.
+
+Your own conversation counts too: join calls, and don't answer a notice that changes nothing.
 
 ## What brings the cost down
 
@@ -80,7 +89,7 @@ In the order that paid off when a session ran at hundreds of dollars an hour for
 - **A longer cache** where helpers wait a lot. An hour's copy costs more to write than five minutes' (twice the input
   price against 1.25 times), and is far cheaper than loading a large memory again.
 - **A limit on memory.** In that session 8 % of the helpers grew past 500,000 tokens and made up 64 % of what helpers
-  cost, half of them within three hours. An hourly check finds such a helper late, so put it in the brief: search for the
+  cost, half of them within three hours. A check like this one finds such a helper late, so put it in the brief: search for the
   function and print about 40 lines, send long output to a file, hand over at 300,000.
 - **Fewer at once.** Helpers that wait for the same machines let each other's memories expire.
 - **A model named for every helper.** With none named by the call, its agent type or a setting, it runs on the

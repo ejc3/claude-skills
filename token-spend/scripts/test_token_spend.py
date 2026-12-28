@@ -1,11 +1,15 @@
 """python3 -m unittest discover -s token-spend/scripts"""
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -692,7 +696,7 @@ class Spend(unittest.TestCase):
             )
 
     def check(self, home, *more, until="2026-01-02T10:21", chat=None):
-        """Runs the hourly check on one session with every finding but `large`, and returns its line and the output."""
+        """Runs the check on one session with every finding but `large` and a main chat of a million tokens, and returns its line and the output."""
         project = os.path.join(home, "projects", "p")
         os.makedirs(os.path.join(project, "s", "subagents"), exist_ok=True)
         with open(os.path.join(project, "s.jsonl"), "w") as file:
@@ -718,17 +722,17 @@ class Spend(unittest.TestCase):
             told = os.path.join(home, "told.json")
             for _ in range(2):  # looking is not telling
                 row, out = self.check(home, "--told", told)
-                self.assertIn("reload,opus,memory", row, out)
+                self.assertIn("reload,opus", row, out)
             sent = subprocess.run(
-                [sys.executable, SCRIPT, "--told", told, "--sent", "s:reload,opus"],
+                [sys.executable, SCRIPT, "--told", told, "--sent", "s:reload"],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(sent.returncode, 0, sent.stderr)
             row, out = self.check(home, "--told", told)
-            self.assertIn("  memory  ", row, out)
+            self.assertIn("  opus  ", row, out)
             self.assertNotIn("reload", row)
-            self.assertIn("left out: s reload,opus", out)
+            self.assertIn("left out: s reload\n", out)
 
     def test_a_sent_finding_that_does_not_exist_is_refused(self):
         with tempfile.TemporaryDirectory() as home:
@@ -748,13 +752,13 @@ class Spend(unittest.TestCase):
             row, out = self.check(home, until="2026-01-02T10:40")
             self.assertIn("  -  ", row, out)
             self.assertIn("idle", out)
-            self.assertIn("s reload,opus,memory", out)
+            self.assertIn("s reload,opus", out)
 
     def test_a_chat_on_the_one_hour_cache_is_not_idle_after_twenty_minutes(self):
         with tempfile.TemporaryDirectory() as home:
             chat = line("2026-01-02T10:20:30Z", "m2", hour=1000)
             row, out = self.check(home, until="2026-01-02T10:40", chat=chat)
-            self.assertIn("reload,opus,memory", row, out)
+            self.assertIn("reload,opus", row, out)
 
     def test_a_session_that_spent_little_has_no_findings(self):
         with tempfile.TemporaryDirectory() as home:
@@ -811,6 +815,111 @@ class Spend(unittest.TestCase):
             self.assertEqual(errors, [""] * 6)
             with open(told) as file:
                 self.assertEqual(len(json.load(file)), 300)
+
+    def watch(self, *calls, own="own", since=None):
+        """Runs the watch from 10:00 on a clock of its own. `calls` are (minutes after, session, file text), written
+        when the clock passes them. Returns the minutes it took and what it printed."""
+        start = datetime(2026, 1, 2, 10, tzinfo=timezone.utc).timestamp()
+        clock, waiting = [start], sorted(calls)
+        with tempfile.TemporaryDirectory() as home:
+            project = os.path.join(home, "projects", "p")
+            os.makedirs(project)
+            with open(os.path.join(project, "old.jsonl"), "w") as file:
+                file.write(line("2026-01-02T09:59:00Z", "o1", new=1000) + "\n")
+
+            def sleep(seconds):
+                clock[0] += seconds
+                while waiting and start + waiting[0][0] * 60 <= clock[0]:
+                    _, name, text = waiting.pop(0)
+                    path = os.path.join(project, name + ".jsonl")
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "a") as file:
+                        file.write(text + "\n")
+
+            env = {"CLAUDE_CONFIG_DIR": home, "CLAUDE_CODE_SESSION_ID": own}
+            with mock.patch.dict(os.environ, env), io.StringIO() as out:
+                with contextlib.redirect_stdout(out):
+                    t.watch(since, now=lambda: clock[0], sleep=sleep)
+                return (clock[0] - start) / 60, out.getvalue()
+
+    def test_the_watch_waits_an_hour_when_a_session_worked_at_once(self):
+        call = line("2026-01-02T10:05:00Z", "c1", new=1000)
+        took, said = self.watch((5, "busy", call))
+        self.assertEqual(took, 60)
+        self.assertIn("1 session", said)
+        self.assertIn("--all --since 2026-01-02T10:00:00+00:00", said)
+
+    def test_the_watch_covers_the_time_since_the_check_before_it(self):
+        # `old` worked at 09:59, after a check that looked until 09:55.
+        since = datetime(2026, 1, 2, 9, 55, tzinfo=timezone.utc).timestamp()
+        took, said = self.watch(since=since)
+        self.assertEqual(took, 60)
+        self.assertIn("--all --since 2026-01-02T09:55:00+00:00", said)
+
+    def test_a_watch_that_is_killed_has_said_what_it_covers(self):
+        with tempfile.TemporaryDirectory() as home:
+            ran = subprocess.Popen(
+                [sys.executable, SCRIPT, "--watch", "--since", "2026-01-02T09:55Z"],
+                stdout=subprocess.PIPE,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            )
+            late = threading.Timer(5, ran.kill)
+            late.start()
+            said = ran.stdout.readline()
+            late.cancel()
+            ran.kill()
+            ran.communicate()
+            self.assertIn("2026-01-02T09:55:00+00:00", said)
+
+    def test_the_check_says_until_when_it_looked(self):
+        with tempfile.TemporaryDirectory() as home:
+            _, out = self.check(home)
+            self.assertIn("--watch --since 2026-01-02T10:21:00+00:00", out)
+
+    def test_a_finding_told_and_since_fixed_is_not_told_again(self):
+        # Told at 10:20:10, after all its waste; four hours on, the window still holds that waste.
+        at = datetime(2026, 1, 2, 10, 20, 10, tzinfo=timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as home:
+            told = os.path.join(home, "told.json")
+            with open(told, "w") as file:
+                json.dump({"s": {"opus": at}}, file)
+            chat = line("2026-01-02T14:20:00Z", "m2", new=100_000)
+            row, out = self.check(
+                home, "--told", told, until="2026-01-02T14:21", chat=chat
+            )
+            self.assertIn("  reload  ", row, out)
+            self.assertNotIn("opus", row)
+
+    def test_a_finding_told_and_still_true_is_told_again(self):
+        # Told at 10:10; its helper made one more call on Opus after that.
+        at = datetime(2026, 1, 2, 10, 10, tzinfo=timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as home:
+            told = os.path.join(home, "told.json")
+            with open(told, "w") as file:
+                json.dump({"s": {"opus": at}}, file)
+            chat = line("2026-01-02T14:20:00Z", "m2", new=500_000)
+            row, out = self.check(
+                home, "--told", told, until="2026-01-02T14:21", chat=chat
+            )
+            self.assertIn("  opus  ", row, out)
+
+    def test_the_watch_looks_every_half_hour_after_the_first(self):
+        call = line("2026-01-02T12:10:00Z", "c1", new=1000)
+        self.assertEqual(self.watch((130, "busy", call))[0], 150)
+
+    def test_the_watch_sees_a_helper_at_work_and_a_model_without_a_price(self):
+        call = line("2026-01-02T10:05:00Z", "c1", model="claude-new-9", new=1000)
+        self.assertEqual(self.watch((5, "old/subagents/agent-a", call))[0], 60)
+
+    def test_the_watch_ends_after_a_day_when_nothing_worked(self):
+        took, said = self.watch(
+            (5, "own", line("2026-01-02T10:05:00Z", "w1", new=1000)),  # itself
+            (6, "own/subagents/agent-a", line("2026-01-02T10:06:00Z", "w2", new=1000)),
+            (7, "old", json.dumps({"type": "mode", "mode": "plan"})),  # no model call
+        )
+        self.assertEqual(took, 24 * 60)
+        self.assertIn("no session", said)
 
     def test_hours_are_listed_in_the_order_they_happened(self):
         calls = [

@@ -2,7 +2,8 @@
 """What a Claude Code session and its helpers cost at list price, and why: by hour, by day, by kind of cost, by helper.
 
     token_spend.py                                the last 24 hours of the session this runs in
-    token_spend.py --all --hours 1                every session on this machine with its findings: the hourly check
+    token_spend.py --all --hours 24               every session on this machine with its findings: the check
+    token_spend.py --watch                        wait until a session worked, an hour at least and a day at most
     token_spend.py --since 2026-01-05 --zone America/New_York --repo ~/src/app --out /tmp/spend
 
 Reads the token counts in the records under ~/.claude/projects (a session's <session>.jsonl and its helpers' files
@@ -19,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from multiprocessing import Pool
 from zoneinfo import ZoneInfo
@@ -364,12 +366,11 @@ def about_of(file):
     return about
 
 
-# The findings the hourly check acts on, from a row of every_session.
+# The findings the check acts on, from a row of every_session.
 FINDINGS = {
     "reload": lambda r: r["reload"] >= 0.15 * r["usd"],
     "large": lambda r: r["large"] > 0,
     "opus": lambda r: (r["dear"] or 0) >= 0.5,
-    "memory": lambda r: r["chat"] > 400_000,
 }
 
 
@@ -421,20 +422,60 @@ def sent_of(given):
     return sent
 
 
+def still_so(row, finding, told, least):
+    """Whether a finding told at `told` holds for the calls the session made after it."""
+    calls, name, zone, earlier, big = row["all"]
+    after = datetime.fromtimestamp(told, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    later = [call for call in calls if call[0] > after]
+    known = {*earlier, *(call[1] for call in calls if call[0] <= after)}
+    return bool(later) and finding in findings_of(
+        row_of(later, name, zone, known, big), least
+    )
+
+
 def sort_findings(rows, least, told, now, hours=3):
-    """Sets each row's findings: `held` were told in the last `hours`, `new` are to be told. An idle session, whose
-    chat's cache has expired, keeps them in `idle`: a message would make it load its whole memory again."""
+    """Sets each row's findings: `held` were told in the last `hours`, `new` are to be told. One told before that
+    counts again only for what the session did since. An idle session, whose chat's cache has expired, keeps them in
+    `idle`: a message would make it load its whole memory again."""
     for row in rows:
         before = told.get(row["session"]) or {}
-        found = findings_of(row, least)
-        row["held"] = [f for f in found if now - before.get(f, 0) < hours * 3600]
-        fresh = [f for f in found if f not in row["held"]]
+        row["held"], fresh = [], []
+        for finding in findings_of(row, least):
+            at = before.get(finding)
+            if at is not None and now - at < hours * 3600:
+                row["held"].append(finding)
+            elif at is None or still_so(row, finding, at, least):
+                fresh.append(finding)
         warm = row["expires"] and row["expires"].timestamp() > now
         row["new"], row["idle"] = (fresh, []) if warm else ([], fresh)
 
 
+def row_of(calls, name, zone, earlier, big):
+    """What the check says of a session, from its calls."""
+    found = analyse(calls, zone, earlier, name)
+    days = found["days"]
+    helpers = {k: v for k, v in found["helpers"].items() if k != name}
+    # Helpers on a model priced like Opus or above (output at $20 a million or more): the share Sonnet could take.
+    helper_usd = [
+        (sum(dollars), PRICES[price_name(model)][4] >= 20)
+        for _, who, model, _, dollars in calls
+        if who != name
+    ]
+    spent = sum(u for u, _ in helper_usd)
+    return {
+        "last": calls[-1][0],
+        "usd": sum(r["usd"] for r in days),
+        "reload": sum(r["reload"] for r in days),
+        "helpers": len(helpers),
+        "dear": sum(u for u, dear in helper_usd if dear) / spent if spent else None,
+        "large": sum(v["memory"] > big for v in helpers.values()),
+        "memory": max(v["memory"] for v in found["helpers"].values()),
+        "expires": found["expires"].get(name),
+    }
+
+
 def every_session(since, until, zone, pool, big):
-    """One row for each session on this machine with calls in the time, dearest first: the hourly check."""
+    """One row for each session on this machine with calls in the time, dearest first: the check."""
     home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
     begun = datetime.fromisoformat(since + "+00:00").timestamp()
     rows, unpriced, models = [], collections.Counter(), set()
@@ -454,40 +495,20 @@ def every_session(since, until, zone, pool, big):
         if not calls:
             continue
         name = os.path.basename(folder)
-        found = analyse(calls, zone, earlier, name)
-        days = found["days"]
-        helpers = {k: v for k, v in found["helpers"].items() if k != name}
-        # Helpers on a model priced like Opus or above (output at $20 a million or more): the share Sonnet could take.
-        helper_usd = [
-            (sum(dollars), PRICES[price_name(model)][4] >= 20)
-            for _, who, model, _, dollars in calls
-            if who != name
-        ]
-        spent = sum(u for u, _ in helper_usd)
         rows.append(
             {
                 "session": name,
                 "cwd": about.get("cwd") or os.path.basename(os.path.dirname(folder)),
                 "title": about.get("title") or "",
-                "last": calls[-1][0],
-                "usd": sum(r["usd"] for r in days),
-                "reload": sum(r["reload"] for r in days),
-                "calls": len(calls),
-                "helpers": len(helpers),
-                "dear": sum(u for u, dear in helper_usd if dear) / spent
-                if spent
-                else None,
-                "large": sum(v["memory"] > big for v in helpers.values()),
-                "memory": max(v["memory"] for v in found["helpers"].values()),
-                "chat": found["helpers"].get(name, {}).get("memory", 0),
-                "expires": found["expires"].get(name),
+                "all": (calls, name, zone, earlier, big),
+                **row_of(calls, name, zone, earlier, big),
             }
         )
     return sorted(rows, key=lambda r: -r["usd"]), unpriced, models
 
 
 def print_sessions(rows, zone):
-    """The hourly check's table: one line a session, and the findings the told file held back."""
+    """The check's table: one line a session, and the findings the told file held back."""
     total, reload = sum(r["usd"] for r in rows), sum(r["reload"] for r in rows)
     print(
         f"${total:,.2f} at list price in {len(rows)} sessions, {100 * reload / (total or 1):.0f}% of it loading expired memories again"
@@ -527,7 +548,12 @@ def asked():
     ask.add_argument(
         "--all",
         action="store_true",
-        help="every session on this machine, one line each (the hourly check)",
+        help="every session on this machine, one line each (the check)",
+    )
+    ask.add_argument(
+        "--watch",
+        action="store_true",
+        help="wait an hour, then look every 30 minutes, until another session has made a model call since --since (now) or a day has passed",
     )
     ask.add_argument("--hours", type=float, help="the last so many hours (24)")
     ask.add_argument("--since", help="a date or time in --zone, in place of --hours")
@@ -614,6 +640,50 @@ def window_of(said, zone):
     return since.strftime(form), end.strftime(form) if said.until else "9999", end
 
 
+def worked_since(begun):
+    """The sessions on this machine, but not the one this runs in, that made a model call since `begun`."""
+    home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+    since = datetime.fromtimestamp(begun, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    projects = os.path.join(glob.escape(home), "projects", "*")
+    worked = set()
+    for file in glob.iglob(os.path.join(projects, "**", "*.jsonl"), recursive=True):
+        # projects/<project>/<session>.jsonl, and its helpers' files under projects/<project>/<session>/
+        inside = os.path.relpath(file, os.path.join(home, "projects")).split(os.sep)
+        session = inside[1].removesuffix(".jsonl")
+        if session in worked or session == os.environ.get("CLAUDE_CODE_SESSION_ID"):
+            continue
+        try:
+            if os.path.getmtime(file) < begun:
+                continue
+            calls, unpriced, *_ = calls_of((file, since, "9999"))
+        except FileNotFoundError:
+            continue  # deleted while this looked
+        if calls or unpriced:
+            worked.add(session)
+    return worked
+
+
+def said_time(seconds):
+    return datetime.fromtimestamp(int(seconds), timezone.utc).isoformat()
+
+
+def watch(
+    since=None, now=time.time, sleep=time.sleep, least=3600, every=1800, most=86400
+):
+    """Returns when another session has worked since `since` (now when left out): after `least` seconds, then looking
+    every `every`, and after `most` whether one has or not. Prints what to run next, at the start too, for a watch
+    that is stopped before its end."""
+    begun = now()
+    since = begun if since is None else since
+    again = f"--all --since {said_time(since)}"
+    print(f"watching; if this is stopped, check with: {again}", flush=True)
+    sleep(least)
+    while not (worked := worked_since(since)) and now() < begun + most:
+        sleep(min(every, begun + most - now()))
+    print(f"{len(worked) or 'no'} session{'' if len(worked) < 2 else 's'} worked")
+    print(f"check again: {again}")
+
+
 def count_landed(days, said, since, until):
     """Sets how many changes landed on each day."""
     log = subprocess.run(
@@ -659,6 +729,20 @@ def write_tables(out, found, summary):
             )
 
 
+def check(said, zone, pool, window, price_file, local):
+    """Prints every session with its findings. Returns the exit code."""
+    since, until, end = window
+    rows, unpriced, models = every_session(since, until, zone, pool, said.big)
+    told = told_in(os.path.expanduser(said.told)) if said.told else {}
+    sort_findings(rows, said.least, told, end.timestamp())
+    print_sessions(rows, zone)
+    print(f"wait for the next check: --watch --since {said_time(end.timestamp())}")
+    say_priced_by(models, price_file, local)
+    if unpriced:
+        print("\n" + without_price(unpriced))
+    return 1 if unpriced else 0
+
+
 def main():
     said = asked()
     if said.sent:
@@ -669,6 +753,10 @@ def main():
         )
         return 0
     zone = ZoneInfo(said.zone)
+    if said.watch:
+        since = datetime.fromisoformat(window_of(said, zone)[0] + "+00:00")
+        watch(since.timestamp() if said.since else None)
+        return 0
     price_file = price_file_of()
     local = prices_from(price_file) if price_file else {}
     install(local)
@@ -677,14 +765,7 @@ def main():
         min(4, os.cpu_count() or 1), initializer=install, initargs=(local,)
     ) as pool:
         if said.all:
-            rows, unpriced, models = every_session(since, until, zone, pool, said.big)
-            told = told_in(os.path.expanduser(said.told)) if said.told else {}
-            sort_findings(rows, said.least, told, end.timestamp())
-            print_sessions(rows, zone)
-            say_priced_by(models, price_file, local)
-            if unpriced:
-                print("\n" + without_price(unpriced))
-            return 1 if unpriced else 0
+            return check(said, zone, pool, (since, until, end), price_file, local)
         folder = session_folder(said.session)
         calls, unpriced, earlier, _ = session_calls(folder, since, until, pool)
     missed = without_price(unpriced)
