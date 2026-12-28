@@ -31,10 +31,10 @@ WORDS = {"reload": "loading an expired memory again", "reread": "rereading memor
          "fresh": "reading something new", "answers": "writing"}
 
 
-def price_name(model):
+def price_name(model, names=None):
     """The longest name in PRICES that the model's name holds and that no further version number follows:
     opus-5 prices claude-opus-5 and not claude-opus-5-7, haiku-4-5 prices claude-haiku-4-5-20251001."""
-    fits = [n for n in PRICES if re.search(re.escape(n) + r"(?!-\d{1,2}(?!\d))", model)]
+    fits = [n for n in names or PRICES if re.search(re.escape(n) + r"(?!-\d{1,2}(?!\d))", model)]
     return max(fits, key=len, default=None)
 
 
@@ -49,8 +49,8 @@ def prices_from(path):
         sys.exit(f"price file {path}: needs a JSON object of model names")
     number = lambda p: isinstance(p, (int, float)) and not isinstance(p, bool) and p >= 0
     for name, price in given.items():
-        if name in BUILT_IN:
-            sys.exit(f"price file {path}: {name} has a published price here already")
+        if price_name(name, BUILT_IN):  # claude-opus-5-6 as much as opus-5-6
+            sys.exit(f"price file {path}: {name} has a published price here already ({price_name(name, BUILT_IN)})")
         if not (isinstance(price, str) and price in BUILT_IN or isinstance(price, list) and len(price) == 5 and all(map(number, price))):
             sys.exit(f"price file {path}: {name} needs one of {', '.join(BUILT_IN)} or five numbers, not {price!r}")
     return given

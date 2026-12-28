@@ -172,7 +172,7 @@ class Spend(unittest.TestCase):
 
     def test_a_price_file_it_cannot_use_is_refused_by_name(self):
         for given in ([["house-model", "opus-5-5"]], {"house-model": [True, 1, 1, 1, 1]}, {"house-model": [-1, 1, 1, 1, 1]},
-                      {"opus-5-6": [1, 1, 1, 1, 1]}):
+                      {"opus-5-6": [1, 1, 1, 1, 1]}, {"claude-opus-5-6": [1, 1, 1, 1, 1]}):
             with self.subTest(given=given), tempfile.TemporaryDirectory() as home:
                 prices = os.path.join(home, "prices.json")
                 with open(prices, "w") as file:
