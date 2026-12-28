@@ -40,11 +40,11 @@ def line(at, id, model="claude-opus-5-6", new=0, five=0, hour=0, read=0, out=0):
 
 
 class Spend(unittest.TestCase):
-    def run_on(self, main, helper, *more, more_files={}):
+    def run_on(self, main, helper, *more, more_files=None):
         with tempfile.TemporaryDirectory() as home:
             folder = os.path.join(home, "session")
             os.makedirs(os.path.join(folder, "subagents"))
-            helpers = {"agent-a1": helper, **more_files}
+            helpers = {"agent-a1": helper, **(more_files or {})}
             for name, lines in [(folder + ".jsonl", main)] + [
                 (os.path.join(folder, "subagents", k + ".jsonl"), v)
                 for k, v in helpers.items()
@@ -248,12 +248,15 @@ class Spend(unittest.TestCase):
                 "CLAUDE_CONFIG_DIR": home,
                 "CLAUDE_CODE_SESSION_ID": "example-session",
             }
-            run = lambda *more: subprocess.run(
-                [sys.executable, SCRIPT, "--since", "2026-01-02", *more],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
+
+            def run(*more):
+                return subprocess.run(
+                    [sys.executable, SCRIPT, "--since", "2026-01-02", *more],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+
             self.assertIn("1 calls", run().stdout)
             self.assertIn(
                 "no records of session",
@@ -335,7 +338,9 @@ class Spend(unittest.TestCase):
                 )
 
     def test_an_earlier_model_has_its_own_price(self):
-        million = lambda kind: {kind: 1_000_000}
+        def million(kind):
+            return {kind: 1_000_000}
+
         self.assertAlmostEqual(
             sum(t.cost("claude-opus-5", million("input_tokens"))[1]), 5
         )
@@ -445,12 +450,15 @@ class Spend(unittest.TestCase):
                     os.path.join(home, "projects", "p", name + ".jsonl"), "w"
                 ) as file:
                     file.write(line("2026-01-02T10:00:00Z", name, new=1000) + "\n")
-            run = lambda id: subprocess.run(
-                [sys.executable, SCRIPT, "--session", id, "--since", "2026-01-02"],
-                capture_output=True,
-                text=True,
-                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
-            )
+
+            def run(id):
+                return subprocess.run(
+                    [sys.executable, SCRIPT, "--session", id, "--since", "2026-01-02"],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+                )
+
             self.assertIn("1 calls", run("abc").stdout)
             self.assertIn("2 sessions start with ab", run("ab").stderr)
 
@@ -484,9 +492,9 @@ class Spend(unittest.TestCase):
             )
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
             rows = [
-                l
-                for l in ran.stdout.splitlines()
-                if l.strip().startswith(("4.00", "0.01"))
+                text
+                for text in ran.stdout.splitlines()
+                if text.strip().startswith(("4.00", "0.01"))
             ]
             self.assertEqual(len(rows), 2, ran.stdout)
             self.assertIn("dear  /src/app  fix the build", rows[0])
@@ -530,7 +538,11 @@ class Spend(unittest.TestCase):
                 text=True,
                 env={**os.environ, "CLAUDE_CONFIG_DIR": home},
             )
-            [row] = [l for l in ran.stdout.splitlines() if l.strip().startswith("8.00")]
+            [row] = [
+                text
+                for text in ran.stdout.splitlines()
+                if text.strip().startswith("8.00")
+            ]
             self.assertEqual(row.split()[3], "75%", ran.stdout)
 
     def test_a_price_file_replaces_a_published_price_and_says_so(self):
@@ -695,26 +707,29 @@ class Spend(unittest.TestCase):
                     + "\n"
                 )
             told = os.path.join(home, "told.json")
-            run = lambda: subprocess.run(
-                [
-                    sys.executable,
-                    SCRIPT,
-                    "--all",
-                    "--since",
-                    "2026-01-02",
-                    "--until",
-                    "2026-01-03",
-                    "--told",
-                    told,
-                ],
-                capture_output=True,
-                text=True,
-                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
-            )
+
+            def run():
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        SCRIPT,
+                        "--all",
+                        "--since",
+                        "2026-01-02",
+                        "--until",
+                        "2026-01-03",
+                        "--told",
+                        told,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+                )
+
             first, second = run(), run()
-            [row] = [l for l in first.stdout.splitlines() if " s  " in l]
+            [row] = [text for text in first.stdout.splitlines() if " s  " in text]
             self.assertIn("reload,opus,memory", row, first.stdout + first.stderr)
-            [row] = [l for l in second.stdout.splitlines() if " s  " in l]
+            [row] = [text for text in second.stdout.splitlines() if " s  " in text]
             self.assertIn(" -  ", row, second.stdout)
             self.assertIn("left out: s memory,opus,reload", second.stdout)
             self.assertEqual(
@@ -737,8 +752,45 @@ class Spend(unittest.TestCase):
                 text=True,
                 env={**os.environ, "CLAUDE_CONFIG_DIR": home},
             )
-            [row] = [l for l in ran.stdout.splitlines() if " s  " in l]
+            [row] = [text for text in ran.stdout.splitlines() if " s  " in text]
             self.assertIn(" -  ", row, ran.stdout)
+
+    def test_installing_the_same_prices_twice_changes_nothing(self):
+        # A forked worker inherits the parent's prices and installs them again.
+        prices, long = dict(t.PRICES), dict(t.LONG)
+        given = {
+            "opus-5-6": "sonnet-5-6",
+            "sonnet-5-6": "haiku-4-5",
+            "house-model": "haiku-5-5",
+        }
+        try:
+            t.install(given)
+            once = dict(t.PRICES), dict(t.LONG)
+            t.install(given)
+            self.assertEqual((t.PRICES, t.LONG), once)
+            self.assertEqual(t.PRICES["opus-5-6"], prices["sonnet-5-6"])
+            self.assertEqual(t.LONG["house-model"], long["haiku-5-5"])
+        finally:
+            t.install({})
+        self.assertEqual((t.PRICES, t.LONG), (prices, long))
+
+    def test_checks_that_overlap_keep_each_others_findings(self):
+        with tempfile.TemporaryDirectory() as home:
+            told = os.path.join(home, "told.json")
+            code = "import sys, token_spend as t\nfor n in range(50): t.not_told([{'session': f'{sys.argv[1]}-{n}', 'findings': ['opus']}], sys.argv[2], 1e9)"
+            checks = [
+                subprocess.Popen(
+                    [sys.executable, "-c", code, str(who), told],
+                    cwd=HERE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for who in range(6)
+            ]
+            errors = [check.communicate()[1] for check in checks]
+            self.assertEqual(errors, [""] * 6)
+            with open(told) as file:
+                self.assertEqual(len(json.load(file)), 300)
 
     def test_hours_are_listed_in_the_order_they_happened(self):
         calls = [

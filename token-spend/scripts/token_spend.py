@@ -23,6 +23,11 @@ from datetime import datetime, timedelta, timezone
 from multiprocessing import Pool
 from zoneinfo import ZoneInfo
 
+try:
+    import fcntl
+except ImportError:  # Windows: checks that overlap are not held apart there
+    fcntl = None
+
 # Dollars per million tokens: new input, written to the cache for 5 minutes, for an hour, read from it, output.
 # From https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25 (the earlier models on 2026-12-28).
 # Check them before you quote a number. A model with no row here goes in a price file (`prices_from`).
@@ -41,10 +46,9 @@ PRICES = {
     "haiku-5-5": (0.1, 0.125, 0.2, 0.01, 0.5),
     "haiku-4-5": (1, 1.25, 2, 0.1, 5),
 }
-BUILT_IN = tuple(PRICES)
-LONG = {
-    "haiku-5-5": (100_000, 5)
-}  # a prompt over so many tokens costs so many times as much
+# A prompt over so many tokens costs so many times as much.
+LONG = {"haiku-5-5": (100_000, 5)}
+BUILT_IN, BUILT_IN_LONG = dict(PRICES), dict(LONG)
 PARTS = ("reload", "reread", "fresh", "answers")
 WORDS = {
     "reload": "loading an expired memory again",
@@ -54,14 +58,10 @@ WORDS = {
 }
 
 
-def price_name(model, names=None):
+def price_name(model):
     """The longest name in PRICES that the model's name holds and that no further version number follows:
     opus-5 prices claude-opus-5 and not claude-opus-5-7, haiku-4-5 prices claude-haiku-4-5-20251001."""
-    fits = [
-        n
-        for n in names or PRICES
-        if re.search(re.escape(n) + r"(?!-\d{1,2}(?!\d))", model)
-    ]
+    fits = [n for n in PRICES if re.search(re.escape(n) + r"(?!-\d{1,2}(?!\d))", model)]
     return max(fits, key=len, default=None)
 
 
@@ -74,12 +74,15 @@ def prices_from(path):
         sys.exit(f"price file {path}: {error}")
     if not isinstance(given, dict):
         sys.exit(f"price file {path}: needs a JSON object of model names")
-    number = (
-        lambda p: isinstance(p, (int, float))
-        and not isinstance(p, bool)
-        and math.isfinite(p)
-        and p >= 0
-    )
+
+    def number(p):
+        return (
+            isinstance(p, (int, float))
+            and not isinstance(p, bool)
+            and math.isfinite(p)
+            and p >= 0
+        )
+
     for name, price in given.items():
         if not (
             isinstance(price, str)
@@ -95,17 +98,24 @@ def prices_from(path):
 
 
 def install(given):
-    """Adds or replaces what prices_from read, five numbers first, so a name priced as another follows its replaced
-    price. Each worker runs it too: where workers start afresh (macOS) they do not share it."""
-    for name, price in sorted(given.items(), key=lambda item: isinstance(item[1], str)):
-        if isinstance(price, str):
-            PRICES[name] = PRICES[price]
-            LONG[name] = LONG[price] if price in LONG else None
-        else:
+    """Sets the prices to the published ones with what prices_from read added or replaced. A name priced as another
+    follows that one's five numbers in the file, where it has them, and else its published price. Every worker runs
+    it, on top of the parent's prices where it is forked, so it starts from the published prices each time."""
+    PRICES.clear()
+    LONG.clear()
+    PRICES.update(BUILT_IN)
+    LONG.update(BUILT_IN_LONG)
+    for name, price in given.items():
+        if not isinstance(price, str):
             PRICES[name] = tuple(price)
-            LONG[name] = None
-        if LONG[name] is None:
-            del LONG[name]
+            LONG.pop(name, None)
+    prices, long = dict(PRICES), dict(LONG)
+    for name, price in given.items():
+        if isinstance(price, str):
+            PRICES[name] = prices[price]
+            LONG.pop(name, None)
+            if price in long:
+                LONG[name] = long[price]
 
 
 def cost(model, use):
@@ -185,7 +195,10 @@ def calls_of(job):
 
 def analyse(calls, zone, earlier=(), main=None):
     """Every table, from calls (at, who, model, tokens, dollars) in time order."""
-    box = lambda: collections.defaultdict(float)
+
+    def box():
+        return collections.defaultdict(float)
+
     hours, days, helpers = (collections.defaultdict(box) for _ in range(3))
     models, seen = box(), collections.defaultdict(set)
     known, window, start, total, peak = set(earlier), [], 0, 0.0, (0.0, None)
@@ -220,7 +233,8 @@ def analyse(calls, zone, earlier=(), main=None):
             row["calls"] += 1
             row["reloads"] += again
             row["memory"] = max(row["memory"], memory)
-        seen[hour].update({who} - {main}), seen[day].update({who} - {main})
+        seen[hour].update({who} - {main})
+        seen[day].update({who} - {main})
         models[model] += spent
         window.append((then, spent))
         total += spent
@@ -229,10 +243,11 @@ def analyse(calls, zone, earlier=(), main=None):
             start += 1
         if total > peak[0]:
             peak = (total, local)
+
     # In the order first seen, which is time order: sorting the labels would put an hour that comes twice backward east of UTC.
-    table = lambda rows, key: [
-        {key: k, **row, "helpers": len(seen[k])} for k, row in rows.items()
-    ]
+    def table(rows, key):
+        return [{key: k, **row, "helpers": len(seen[k])} for k, row in rows.items()]
+
     return {
         "hours": table(hours, "hour"),
         "days": table(days, "day"),
@@ -362,24 +377,31 @@ def findings_of(row, least):
 
 def not_told(rows, path, now, hours=3):
     """Keeps in each row's `new` only the findings not told to its session in the last `hours`, and records them in
-    the file at `path` as told now. Exits on a file it cannot read."""
-    try:
-        told = json.load(open(path)) if os.path.exists(path) else {}
-    except (OSError, ValueError) as error:
-        sys.exit(f"told file {path}: {error}")
-    if not isinstance(told, dict):
-        sys.exit(f"told file {path}: needs a JSON object of session ids")
-    for row in rows:
-        before = told.get(row["session"]) or {}
-        row["new"] = [
-            f for f in row["findings"] if now - before.get(f, 0) >= hours * 3600
-        ]
-        for f in row["new"]:
-            told.setdefault(row["session"], {})[f] = now
+    the file at `path` as told now. Exits on a file it cannot read. Checks that overlap take turns."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path + ".new", "w") as file:
-        json.dump(told, file)
-    os.replace(path + ".new", path)
+    with open(path + ".lock", "w") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # held until the file is closed
+        told = {}
+        if os.path.exists(path):
+            try:
+                with open(path) as file:
+                    told = json.load(file)
+            except (OSError, ValueError) as error:
+                sys.exit(f"told file {path}: {error}")
+        if not isinstance(told, dict):
+            sys.exit(f"told file {path}: needs a JSON object of session ids")
+        for row in rows:
+            before = told.get(row["session"]) or {}
+            row["new"] = [
+                f for f in row["findings"] if now - before.get(f, 0) >= hours * 3600
+            ]
+            for f in row["new"]:
+                told.setdefault(row["session"], {})[f] = now
+        written = f"{path}.{os.getpid()}"
+        with open(written, "w") as file:
+            json.dump(told, file)
+        os.replace(written, path)
 
 
 def every_session(since, until, zone, pool, big):
@@ -432,6 +454,38 @@ def every_session(since, until, zone, pool, big):
             }
         )
     return sorted(rows, key=lambda r: -r["usd"]), unpriced, models
+
+
+def print_sessions(rows, zone):
+    """The hourly check's table: one line a session, and the findings the told file held back."""
+    total, reload = sum(r["usd"] for r in rows), sum(r["reload"] for r in rows)
+    print(
+        f"${total:,.2f} at list price in {len(rows)} sessions, {100 * reload / (total or 1):.0f}% of it loading expired memories again"
+    )
+    print(
+        "  dollars  reload  helpers  on opus  large  memory  last call  new findings  session, its folder and name"
+    )
+    for r in rows:
+        last = (
+            datetime.fromisoformat(r["last"])
+            .replace(tzinfo=timezone.utc)
+            .astimezone(zone)
+        )
+        dear = f"{100 * r['dear']:6.0f}%" if r["dear"] is not None else "      -"
+        print(
+            f"  {r['usd']:7,.2f}  {100 * r['reload'] / (r['usd'] or 1):5.0f}%  {r['helpers']:7}  {dear}  {r['large']:5}  {r['memory'] / 1000:5.0f}k"
+            f"  {last:%m-%d %H:%M}  {','.join(r['new']) or '-':12}  {r['session']}  {r['cwd']}  {r['title']}"
+        )
+    told = [r for r in rows if set(r["findings"]) - set(r["new"])]
+    if told:
+        print(
+            "told in the last 3 hours, left out: "
+            + ", ".join(
+                f"{r['session'][:8]} {','.join(sorted(set(r['findings']) - set(r['new'])))}"
+                for r in told
+            )
+        )
+    print("reach a session: claude --resume <id> in its folder")
 
 
 def main():
@@ -525,12 +579,11 @@ def main():
         if said.since
         else (end - timedelta(hours=said.hours or 24)).strftime("%Y-%m-%dT%H:%M:%S")
     )
-    words = (
-        lambda unpriced: "NOT COUNTED, no price here: "
-        + ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items())
-        if unpriced
-        else ""
-    )
+
+    def words(unpriced):
+        lines = ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items())
+        return f"NOT COUNTED, no price here: {lines}" if lines else ""
+
     with Pool(
         min(4, os.cpu_count() or 1), initializer=install, initargs=(local,)
     ) as pool:
@@ -545,36 +598,7 @@ def main():
                     os.path.expanduser(said.told),
                     datetime.now(timezone.utc).timestamp(),
                 )
-            total, reload = sum(r["usd"] for r in rows), sum(r["reload"] for r in rows)
-            print(
-                f"${total:,.2f} at list price in {len(rows)} sessions, {100 * reload / (total or 1):.0f}% of it loading expired memories again"
-            )
-            print(
-                "  dollars  reload  helpers  on opus  large  memory  last call  new findings  session, its folder and name"
-            )
-            for r in rows:
-                last = (
-                    datetime.fromisoformat(r["last"])
-                    .replace(tzinfo=timezone.utc)
-                    .astimezone(zone)
-                )
-                dear = (
-                    f"{100 * r['dear']:6.0f}%" if r["dear"] is not None else "      -"
-                )
-                print(
-                    f"  {r['usd']:7,.2f}  {100 * r['reload'] / (r['usd'] or 1):5.0f}%  {r['helpers']:7}  {dear}  {r['large']:5}  {r['memory'] / 1000:5.0f}k"
-                    f"  {last:%m-%d %H:%M}  {','.join(r['new']) or '-':12}  {r['session']}  {r['cwd']}  {r['title']}"
-                )
-            told = [r for r in rows if set(r["findings"]) - set(r["new"])]
-            if told:
-                print(
-                    "told in the last 3 hours, left out: "
-                    + ", ".join(
-                        f"{r['session'][:8]} {','.join(sorted(set(r['findings']) - set(r['new'])))}"
-                        for r in told
-                    )
-                )
-            print("reach a session: claude --resume <id> in its folder")
+            print_sessions(rows, zone)
             say_priced_by(models)
             if unpriced:
                 print("\n" + words(unpriced))
