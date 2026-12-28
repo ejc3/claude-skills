@@ -1,6 +1,7 @@
 """python3 -m unittest discover -s token-spend/scripts"""
 import json, os, subprocess, sys, tempfile, unittest
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -102,6 +103,16 @@ class Spend(unittest.TestCase):
         calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, usd)) for at, usd in
                  (("2026-01-02T10:30:00", 5), ("2026-01-02T11:20:00", 7), ("2026-01-02T12:00:00", 1))]
         self.assertEqual(t.analyse(calls, timezone.utc)["peak"], (12.0, datetime(2026, 1, 2, 11, 20, tzinfo=timezone.utc)))
+
+    def test_the_hour_that_comes_twice_in_autumn_is_two_hours(self):
+        calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 1)) for at in ("2026-11-01T05:30:00", "2026-11-01T06:30:00")]
+        hours = [row["hour"] for row in t.analyse(calls, ZoneInfo("America/New_York"))["hours"]]
+        self.assertEqual(hours, ["2026-11-01T01-0400", "2026-11-01T01-0500"])
+
+    def test_a_time_with_its_own_offset_keeps_it(self):
+        _, days = self.run_on([line("2026-01-02T10:00:00Z", "m1", new=1_000_000), line("2026-01-02T12:00:00Z", "m2", new=1_000_000)], [],
+                              "--since", "2026-01-02T11:00:00Z", "--zone", "America/New_York")
+        self.assertEqual(days[0]["calls"], 1)
 
 
 if __name__ == "__main__":

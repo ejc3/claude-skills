@@ -90,7 +90,7 @@ def analyse(calls, zone, earlier=(), main=None):
         known.add(who)
         part = {"reload": dollars[1] + dollars[2] if again else 0, "reread": dollars[3],
                 "fresh": dollars[0] + (0 if again else dollars[1] + dollars[2]), "answers": dollars[4]}
-        hour, day = local.strftime("%Y-%m-%dT%H"), local.strftime("%Y-%m-%d")
+        hour, day = local.strftime("%Y-%m-%dT%H%z"), local.strftime("%Y-%m-%d")
         for row in (hours[hour], days[day], helpers[who]):
             for name in PARTS:
                 row[name] += part[name]
@@ -149,7 +149,9 @@ def main():
     ask.add_argument("--out", help="a folder for hours.json, days.json, summary.json (no helper names in them)")
     said = ask.parse_args()
     zone = ZoneInfo(said.zone)
-    utc = lambda text: datetime.fromisoformat(text).replace(tzinfo=zone).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    def utc(text):
+        then = datetime.fromisoformat(text)  # its own offset holds where it has one
+        return (then if then.tzinfo else then.replace(tzinfo=zone)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     until = utc(said.until) if said.until else "9999"
     end = datetime.fromisoformat(until + "+00:00") if said.until else datetime.now(timezone.utc)
     since = utc(said.since) if said.since else (end - timedelta(hours=said.hours or 24)).strftime("%Y-%m-%dT%H:%M:%S")
