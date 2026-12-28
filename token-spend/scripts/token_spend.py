@@ -38,14 +38,16 @@ def cost(model, use):
         five = use.get("cache_creation_input_tokens") or 0
     tokens = (use.get("input_tokens") or 0, five, hour, use.get("cache_read_input_tokens") or 0, use.get("output_tokens") or 0)
     times = 2 if use.get("speed") == "fast" else 1
+    if use.get("inference_geo") == "us":
+        times *= 1.1
     if name in LONG and sum(tokens[:4]) > LONG[name][0]:
         times *= LONG[name][1]
     return tokens, tuple(times * t * p / 1e6 for t, p in zip(tokens, PRICES[name]))
 
 
 def calls_of(job):
-    """The calls in one file since a time. A call is written as several lines with one id: the last one counts."""
-    file, since = job
+    """The calls in one file in a time. A call is written as several lines with one id: the last one counts."""
+    file, since, until = job
     calls, unpriced, earlier = {}, collections.Counter(), False
     with open(file, "rb") as lines:
         for line in lines:
@@ -62,6 +64,8 @@ def calls_of(job):
             if at < since:
                 earlier = True  # it was at work before: its first call here is not its first
                 continue
+            if at[:19] >= until:
+                continue
             priced = cost(model, use)
             if priced is None:
                 unpriced[model] += 1
@@ -71,7 +75,7 @@ def calls_of(job):
     return [(key, who, *call) for key, call in calls.items()], unpriced, who if earlier else None
 
 
-def analyse(calls, zone, earlier=()):
+def analyse(calls, zone, earlier=(), main=None):
     """Every table, from calls (at, who, model, tokens, dollars) in time order."""
     box = lambda: collections.defaultdict(float)
     hours, days, helpers = (collections.defaultdict(box) for _ in range(3))
@@ -94,7 +98,7 @@ def analyse(calls, zone, earlier=()):
             row["calls"] += 1
             row["reloads"] += again
             row["memory"] = max(row["memory"], memory)
-        seen[hour].add(who), seen[day].add(who)
+        seen[hour].update({who} - {main}), seen[day].update({who} - {main})
         models[model] += spent
         window.append((then, spent))
         total += spent
@@ -115,8 +119,10 @@ def session_folder(given):
         sys.exit("which session? --session ID or folder")
     path = os.path.expanduser(given).removesuffix(".jsonl").rstrip("/")
     if os.sep in path:
-        return path
-    found = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{glob.escape(path)}.jsonl"))
+        found = [path + ".jsonl"] if os.path.exists(path + ".jsonl") or os.path.isdir(path) else []
+    else:
+        home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+        found = glob.glob(os.path.join(glob.escape(home), "projects", "*", glob.escape(path) + ".jsonl"))
     return found[0][:-len(".jsonl")] if found else sys.exit(f"no records of session {path}")
 
 
@@ -144,36 +150,41 @@ def main():
     said = ask.parse_args()
     zone = ZoneInfo(said.zone)
     utc = lambda text: datetime.fromisoformat(text).replace(tzinfo=zone).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    since = utc(said.since) if said.since else (datetime.now(timezone.utc) - timedelta(hours=said.hours or 24)).strftime("%Y-%m-%dT%H:%M:%S")
     until = utc(said.until) if said.until else "9999"
+    end = datetime.fromisoformat(until + "+00:00") if said.until else datetime.now(timezone.utc)
+    since = utc(said.since) if said.since else (end - timedelta(hours=said.hours or 24)).strftime("%Y-%m-%dT%H:%M:%S")
     folder = session_folder(said.session)
     files = [folder + ".jsonl"] + [os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs if f.endswith(".jsonl")]
     begun = datetime.fromisoformat(since + "+00:00").timestamp()
-    files = sorted((f for f in files if os.path.exists(f) and os.path.getmtime(f) >= begun), key=os.path.getsize, reverse=True)
+    # The main chat first, and results taken in this order: a call a helper's records repeat is counted as the chat's.
+    files = sorted((f for f in files if os.path.exists(f) and os.path.getmtime(f) >= begun),
+                   key=lambda f: (f != folder + ".jsonl", -os.path.getsize(f)))
     ids, calls, unpriced, earlier = set(), [], collections.Counter(), set()
     with Pool(min(4, os.cpu_count() or 1)) as pool:
-        for part, missing, before in pool.imap_unordered(calls_of, [(f, since) for f in files]):
+        for part, missing, before in pool.imap(calls_of, [(f, since, until) for f in files]):
             unpriced += missing
             earlier.add(before)
             for key, who, at, *rest in part:
-                if key not in ids and at < until:
+                if key not in ids:
                     ids.add(key)
                     calls.append((at, who, *rest))
+    missed = "NOT COUNTED, no price here: " + ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items()) if unpriced else ""
     if not calls:
-        sys.exit("no calls in that time")
+        sys.exit(missed or "no calls in that time")
     calls.sort(key=lambda call: call[0])
-    found = analyse(calls, zone, earlier)
+    main_name = os.path.basename(folder)
+    found = analyse(calls, zone, earlier, main_name)
     total = sum(row["usd"] for row in found["days"])
     print(f"${total:,.2f} at list price, {len(calls):,} calls, {len(found['helpers'])} conversations")
     for name in PARTS:
         spent = sum(row[name] for row in found["days"])
-        print(f"  {100 * spent / total:3.0f}%  ${spent:,.2f}  {WORDS[name]}")
+        print(f"  {100 * spent / (total or 1):3.0f}%  ${spent:,.2f}  {WORDS[name]}")
     print("models: " + ", ".join(f"{m.removeprefix('claude-')} ${v:,.2f}" for m, v in sorted(found["models"].items(), key=lambda i: -i[1])))
     peak, ended = found["peak"]
-    print(f"dearest 60 minutes: ${peak:,.2f}, until {ended:%Y-%m-%d %H:%M} {said.zone}")
-    main_name = os.path.basename(folder)
+    if ended:
+        print(f"dearest 60 minutes: ${peak:,.2f}, until {ended:%Y-%m-%d %H:%M} {said.zone}")
     large = [row for who, row in found["helpers"].items() if row["memory"] > said.big and who != main_name]
-    print(f"helpers past {said.big:,} tokens: {len(large)} of {len(found['helpers'])}, ${sum(row['usd'] for row in large):,.2f}")
+    print(f"helpers past {said.big:,} tokens: {len(large)} of {len(found['helpers'].keys() - {main_name})}, ${sum(row['usd'] for row in large):,.2f}")
     if said.repo:
         log = subprocess.run(["git", "-C", os.path.expanduser(said.repo), "log", said.branch, "--first-parent", f"--since={since}+00:00",
                               "--date=format-local:%Y-%m-%d", "--format=%cd"] + ([f"--until={until}+00:00"] if said.until else []),
@@ -181,20 +192,21 @@ def main():
         landed = collections.Counter(log.stdout.split())
         for row in found["days"]:
             row["landed"] = landed[row["day"]]
-    print("\nday         dollars  reload  conversations" + ("  landed  dollars each" if said.repo else ""))
+    print("\nday         dollars  reload  helpers" + ("  landed  dollars each" if said.repo else ""))
     for row in found["days"]:
         each = f"  {row['landed']:6}  {row['usd'] / row['landed']:12,.2f}" if row.get("landed") else ""
-        print(f"{row['day']}  {row['usd']:8,.0f}  {100 * row['reload'] / row['usd']:5.0f}%  {row['helpers']:13}{each}")
+        print(f"{row['day']}  {row['usd']:8,.0f}  {100 * row['reload'] / (row['usd'] or 1):5.0f}%  {row['helpers']:7}{each}")
     names = names_of(folder)
-    print("\ndearest conversations: dollars, largest memory, memories loaded again")
-    for who, row in sorted(found["helpers"].items(), key=lambda i: -i[1]["usd"])[:12]:
+    print("\ndearest conversations (and any with a large memory): dollars, largest memory, memories loaded again")
+    dearest = sorted(found["helpers"].items(), key=lambda i: -i[1]["usd"])
+    for who, row in dearest[:12] + [i for i in dearest[12:] if i[1]["memory"] > said.big]:  # every large one is named
         print(f"  ${row['usd']:9,.2f}  {row['memory'] / 1000:5.0f}k  {row['reloads']:4.0f}  {'the main chat' if who == main_name else names.get(who) or who}")
-    if unpriced:
-        print("\nNOT COUNTED, no price here: " + ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items()))
+    if missed:
+        print("\n" + missed)
     if said.out:
         out = os.path.expanduser(said.out)
         os.makedirs(out, exist_ok=True)
-        summary = {"usd": round(total, 2), "peak_usd": round(peak, 2), "peak_until": ended.isoformat(), "large": len(large),
+        summary = {"usd": round(total, 2), "peak_usd": round(peak, 2), "peak_until": ended and ended.isoformat(), "large": len(large),
                    "large_usd": round(sum(row["usd"] for row in large), 2), "conversations": len(found["helpers"])}
         for name, value in (("hours", found["hours"]), ("days", found["days"]), ("summary", [summary])):
             with open(os.path.join(out, name + ".json"), "w") as file:

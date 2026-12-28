@@ -7,7 +7,8 @@ description: Find out what a Claude Code session and its helpers (subagents) cos
 
 `scripts/token_spend.py` reads the token counts Claude Code keeps on this machine
 (`~/.claude/projects/<project>/<session>.jsonl` and the helpers' files in the folder beside it), prices every call at
-list price, and says where the money went. It sends nothing anywhere and reads no message text into its result.
+list price, and says where the money went. It sends nothing anywhere and prints no message text; a helper is named by
+the short description it was started with. Fees charged per search (web search) are not counted.
 
 ```sh
 S=~/.claude/skills/token-spend/scripts/token_spend.py
@@ -17,9 +18,9 @@ python3 $S --session <id> --since 2026-01-05 --until 2026-01-06 --zone America/N
   --repo ~/src/app --out /tmp/spend          # one day, dollars for each landed change, tables as JSON
 ```
 
-Exit 1 means a model has no price in the script: add it from the
-[pricing page](https://platform.claude.com/docs/en/about-claude/pricing), or the total is too low. Check the prices
-there before you quote a number: the script names the day they were read.
+A line starting `NOT COUNTED` (and exit 1) means a model has no price in the script:
+add it from the [pricing page](https://platform.claude.com/docs/en/about-claude/pricing), or the total is too low.
+Check the prices there before you quote a number: the script names the day they were read.
 
 **List price is a yardstick, not a bill.** On a subscription the thing that runs out is the usage limit. Say so
 whenever you give someone a dollar figure, and say which sessions it covers: the script counts one.
@@ -41,13 +42,14 @@ not the conversation's first call. That is a rule of thumb: a helper that reads 
 ## The hourly check
 
 1. Run it with `--hours 1`.
-2. Compare with the limits the person set: dollars an hour, helpers at once, the largest memory. If there are none,
-   ask for them once, and start low.
+2. Compare with the limits the person set: dollars an hour, helpers in an hour (the day table's count of those that
+   made a call, not how many ran at the same moment), the largest memory. If there are none, ask for them once, and
+   start low.
 3. **Over the dollars:** no new helper on the most expensive model until it is back under.
 4. **A helper over the memory limit:** at its next clean point it commits and pushes, writes down what is done, what is
    proven, what is next and which traps it met, and stops. A fresh one goes on from that note.
 5. **Room left:** it goes to the next most important work.
-6. Tell the person one line: this hour against the one before, and what you did about it.
+6. Tell the person one line: this hour against the last check's, and what you did about it.
 
 Your own conversation counts too, and is often the dearest one in a quiet hour: join calls, and don't answer a
 notice that changes nothing.
@@ -62,7 +64,8 @@ In the order that paid off when a session ran at hundreds of dollars an hour for
   cost, half of them within three hours. An hourly check finds such a helper late, so put it in the brief: search for the
   function and print about 40 lines, send long output to a file, hand over at 300,000.
 - **Fewer at once.** Helpers that wait for the same machines let each other's memories expire.
-- **A model named for every helper.** Left out, it runs on the session's own, often the dearest.
+- **A model named for every helper.** With none named by the call, its agent type or a setting, it runs on the
+  session's own, often the dearest.
 - **One message in place of three** to an idle helper. A small question goes to a fresh one.
 
 Judge it by dollars for each landed change (`--repo`), not by dollars alone: that number went from 94 to 13. Changes
