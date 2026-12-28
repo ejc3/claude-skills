@@ -1,5 +1,10 @@
 """python3 -m unittest discover -s token-spend/scripts"""
-import json, os, subprocess, sys, tempfile, unittest
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -16,9 +21,22 @@ os.environ["TOKEN_SPEND_PRICES"] = NO_PRICES
 
 
 def line(at, id, model="claude-opus-5-6", new=0, five=0, hour=0, read=0, out=0):
-    use = {"input_tokens": new, "cache_read_input_tokens": read, "output_tokens": out,
-           "cache_creation": {"ephemeral_5m_input_tokens": five, "ephemeral_1h_input_tokens": hour}}
-    return json.dumps({"type": "assistant", "timestamp": at, "message": {"id": id, "model": model, "usage": use}})
+    use = {
+        "input_tokens": new,
+        "cache_read_input_tokens": read,
+        "output_tokens": out,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": five,
+            "ephemeral_1h_input_tokens": hour,
+        },
+    }
+    return json.dumps(
+        {
+            "type": "assistant",
+            "timestamp": at,
+            "message": {"id": id, "model": model, "usage": use},
+        }
+    )
 
 
 class Spend(unittest.TestCase):
@@ -27,50 +45,122 @@ class Spend(unittest.TestCase):
             folder = os.path.join(home, "session")
             os.makedirs(os.path.join(folder, "subagents"))
             helpers = {"agent-a1": helper, **more_files}
-            for name, lines in [(folder + ".jsonl", main)] + [(os.path.join(folder, "subagents", k + ".jsonl"), v) for k, v in helpers.items()]:
+            for name, lines in [(folder + ".jsonl", main)] + [
+                (os.path.join(folder, "subagents", k + ".jsonl"), v)
+                for k, v in helpers.items()
+            ]:
                 with open(name, "w") as file:
                     file.write("\n".join(lines) + "\n")
             out = os.path.join(home, "out")
-            ran = subprocess.run([sys.executable, SCRIPT, "--session", folder, "--since", "2026-01-02",
-                                  "--out", out, *more], capture_output=True, text=True)
-            days = json.load(open(os.path.join(out, "days.json"))) if os.path.exists(out) else None
+            ran = subprocess.run(
+                [
+                    sys.executable,
+                    SCRIPT,
+                    "--session",
+                    folder,
+                    "--since",
+                    "2026-01-02",
+                    "--out",
+                    out,
+                    *more,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            days = (
+                json.load(open(os.path.join(out, "days.json")))
+                if os.path.exists(out)
+                else None
+            )
             return ran, days
 
     def test_an_expired_memory_is_told_from_new_reading(self):
-        ran, days = self.run_on([line("2026-01-02T10:00:00Z", "m1", five=200_000)], [
-            line("2026-01-02T10:00:00Z", "h1", five=200_000, out=1000),   # its first call: new reading
-            line("2026-01-02T10:00:00Z", "h1", five=200_000, out=1000),   # the same call, written twice
-            line("2026-01-02T10:01:00Z", "h2", five=10_000, read=200_000),
-            line("2026-01-02T10:20:00Z", "h3", five=210_000),             # the memory had run out
-        ])
+        ran, days = self.run_on(
+            [line("2026-01-02T10:00:00Z", "m1", five=200_000)],
+            [
+                line(
+                    "2026-01-02T10:00:00Z", "h1", five=200_000, out=1000
+                ),  # its first call: new reading
+                line(
+                    "2026-01-02T10:00:00Z", "h1", five=200_000, out=1000
+                ),  # the same call, written twice
+                line("2026-01-02T10:01:00Z", "h2", five=10_000, read=200_000),
+                line(
+                    "2026-01-02T10:20:00Z", "h3", five=210_000
+                ),  # the memory had run out
+            ],
+        )
         self.assertEqual(ran.returncode, 0, ran.stderr)
         [day] = days
         self.assertEqual((day["reload"], day["reloads"]), (1.05, 1))
-        self.assertEqual((day["fresh"], day["reread"], day["answers"]), (2.05, 0.04, 0.02))
+        self.assertEqual(
+            (day["fresh"], day["reread"], day["answers"]), (2.05, 0.04, 0.02)
+        )
         self.assertEqual((day["usd"], day["helpers"], day["calls"]), (3.16, 1, 4))
 
+    def test_a_large_write_onto_a_warm_cache_is_not_a_reload(self):
+        calls = [("2026-01-02T10:00:00", "h", "claude-opus-5-6", (0, 50_000, 0, 0, 0), t.cost("claude-opus-5-6", {"cache_creation_input_tokens": 50_000})[1]),
+                 ("2026-01-02T10:00:30", "h", "claude-opus-5-6", (0, 60_000, 0, 50_000, 0),
+                  t.cost("claude-opus-5-6", {"cache_creation_input_tokens": 60_000, "cache_read_input_tokens": 50_000})[1])]
+        self.assertEqual(t.analyse(calls, timezone.utc)["days"][0]["reloads"], 0)
+
+    def test_a_one_hour_cache_has_not_expired_after_ten_minutes(self):
+        calls = [("2026-01-02T10:00:00", "h", "claude-opus-5-6", (0, 0, 200_000, 0, 0), (0, 0, 1.6, 0, 0)),
+                 ("2026-01-02T10:10:00", "h", "claude-opus-5-6", (0, 0, 210_000, 0, 0), (0, 0, 1.68, 0, 0)),
+                 ("2026-01-02T11:20:00", "h", "claude-opus-5-6", (0, 0, 220_000, 0, 0), (0, 0, 1.76, 0, 0))]
+        self.assertEqual(t.analyse(calls, timezone.utc)["days"][0]["reloads"], 1)
+
     def test_a_helper_at_work_before_the_window_is_not_new_in_it(self):
-        _, days = self.run_on([line("2026-01-02T10:00:00Z", "m1", new=1000)],
-                              [line("2026-01-01T23:00:00Z", "h0", five=200_000), line("2026-01-02T09:00:00Z", "h1", five=200_000)])
+        _, days = self.run_on(
+            [line("2026-01-02T10:00:00Z", "m1", new=1000)],
+            [
+                line("2026-01-01T23:00:00Z", "h0", five=200_000),
+                line("2026-01-02T09:00:00Z", "h1", five=200_000),
+            ],
+        )
         self.assertEqual([(d["day"], d["reloads"]) for d in days], [("2026-01-02", 1)])
 
     def test_a_model_without_a_price_is_said_and_not_counted_as_free(self):
-        ran, _ = self.run_on([line("2026-01-02T10:00:00Z", "m1", new=1000), line("2026-01-02T10:01:00Z", "m2", model="claude-new-9", new=5)], [])
+        ran, _ = self.run_on(
+            [
+                line("2026-01-02T10:00:00Z", "m1", new=1000),
+                line("2026-01-02T10:01:00Z", "m2", model="claude-new-9", new=5),
+            ],
+            [],
+        )
         self.assertEqual(ran.returncode, 1)
         self.assertIn("NOT COUNTED, no price here: claude-new-9 (1 lines)", ran.stdout)
 
     def test_a_model_without_a_price_is_named_when_it_is_all_there_is(self):
-        ran, _ = self.run_on([line("2026-01-02T10:00:00Z", "m1", model="claude-new-9", new=5)], [])
+        ran, _ = self.run_on(
+            [line("2026-01-02T10:00:00Z", "m1", model="claude-new-9", new=5)], []
+        )
         self.assertEqual(ran.returncode, 1)
         self.assertIn("claude-new-9", ran.stderr)
 
     def test_nothing_after_the_end_is_reported(self):
-        ran, _ = self.run_on([line("2026-01-02T10:00:00Z", "m1", new=1000), line("2026-01-05T10:00:00Z", "m2", model="claude-new-9", new=5)],
-                             [], "--until", "2026-01-03")
+        ran, _ = self.run_on(
+            [
+                line("2026-01-02T10:00:00Z", "m1", new=1000),
+                line("2026-01-05T10:00:00Z", "m2", model="claude-new-9", new=5),
+            ],
+            [],
+            "--until",
+            "2026-01-03",
+        )
         self.assertEqual(ran.returncode, 0, ran.stdout)
 
     def test_hours_count_back_from_the_end_given(self):
-        ran, _ = self.run_on([line("2026-01-02T10:30:00Z", "m1", new=1000)], [], "--since", "", "--until", "2026-01-02T11:00", "--hours", "1")
+        ran, _ = self.run_on(
+            [line("2026-01-02T10:30:00Z", "m1", new=1000)],
+            [],
+            "--since",
+            "",
+            "--until",
+            "2026-01-02T11:00",
+            "--hours",
+            "1",
+        )
         self.assertIn("1 calls", ran.stdout, ran.stderr)
 
     def test_calls_that_cost_nothing_do_not_break_the_report(self):
@@ -79,8 +169,13 @@ class Spend(unittest.TestCase):
 
     def test_every_large_memory_is_named_however_little_it_cost(self):
         main = [line("2026-01-02T10:00:00Z", "m1", new=1000)]
-        others = {f"agent-b{n}": [line("2026-01-02T10:00:00Z", f"b{n}", out=100_000)] for n in range(12)}
-        ran, _ = self.run_on(main, [line("2026-01-02T10:00:00Z", "h1", read=600_000)], more_files=others)
+        others = {
+            f"agent-b{n}": [line("2026-01-02T10:00:00Z", f"b{n}", out=100_000)]
+            for n in range(12)
+        }
+        ran, _ = self.run_on(
+            main, [line("2026-01-02T10:00:00Z", "h1", read=600_000)], more_files=others
+        )
         self.assertIn("agent-a1", ran.stdout)
         self.assertIn("1 of 13", ran.stdout)
 
@@ -92,52 +187,128 @@ class Spend(unittest.TestCase):
         self.assertNotIn("agent-a1", ran.stdout)
 
     def test_us_only_inference_costs_a_tenth_more(self):
-        self.assertAlmostEqual(sum(t.cost("claude-opus-5-6", {"input_tokens": 1_000_000, "inference_geo": "us"})[1]), 4.4)
+        self.assertAlmostEqual(
+            sum(
+                t.cost(
+                    "claude-opus-5-6",
+                    {"input_tokens": 1_000_000, "inference_geo": "us"},
+                )[1]
+            ),
+            4.4,
+        )
 
     def test_a_session_by_id_is_found_where_claude_code_keeps_its_records(self):
         with tempfile.TemporaryDirectory() as home:
             os.makedirs(os.path.join(home, "projects", "p"))
-            with open(os.path.join(home, "projects", "p", "example-session.jsonl"), "w") as file:
+            with open(
+                os.path.join(home, "projects", "p", "example-session.jsonl"), "w"
+            ) as file:
                 file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
-            env = {**os.environ, "CLAUDE_CONFIG_DIR": home, "CLAUDE_CODE_SESSION_ID": "example-session"}
-            run = lambda *more: subprocess.run([sys.executable, SCRIPT, "--since", "2026-01-02", *more], capture_output=True, text=True, env=env)
+            env = {
+                **os.environ,
+                "CLAUDE_CONFIG_DIR": home,
+                "CLAUDE_CODE_SESSION_ID": "example-session",
+            }
+            run = lambda *more: subprocess.run(
+                [sys.executable, SCRIPT, "--since", "2026-01-02", *more],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
             self.assertIn("1 calls", run().stdout)
-            self.assertIn("no records of session", run("--session", os.path.join(home, "projects", "typo")).stderr)
+            self.assertIn(
+                "no records of session",
+                run("--session", os.path.join(home, "projects", "typo")).stderr,
+            )
 
     def test_the_dearest_hour_crosses_the_clock_hour(self):
-        calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, usd)) for at, usd in
-                 (("2026-01-02T10:30:00", 5), ("2026-01-02T11:20:00", 7), ("2026-01-02T12:00:00", 1))]
-        self.assertEqual(t.analyse(calls, timezone.utc)["peak"], (12.0, datetime(2026, 1, 2, 11, 20, tzinfo=timezone.utc)))
+        calls = [
+            (at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, usd))
+            for at, usd in (
+                ("2026-01-02T10:30:00", 5),
+                ("2026-01-02T11:20:00", 7),
+                ("2026-01-02T12:00:00", 1),
+            )
+        ]
+        self.assertEqual(
+            t.analyse(calls, timezone.utc)["peak"],
+            (12.0, datetime(2026, 1, 2, 11, 20, tzinfo=timezone.utc)),
+        )
 
     def test_the_hour_that_comes_twice_in_autumn_is_two_hours(self):
-        calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 1)) for at in ("2026-11-01T05:30:00", "2026-11-01T06:30:00")]
-        hours = [row["hour"] for row in t.analyse(calls, ZoneInfo("America/New_York"))["hours"]]
+        calls = [
+            (at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 1))
+            for at in ("2026-11-01T05:30:00", "2026-11-01T06:30:00")
+        ]
+        hours = [
+            row["hour"]
+            for row in t.analyse(calls, ZoneInfo("America/New_York"))["hours"]
+        ]
         self.assertEqual(hours, ["2026-11-01T01-0400", "2026-11-01T01-0500"])
 
     def test_a_time_with_its_own_offset_keeps_it(self):
-        _, days = self.run_on([line("2026-01-02T10:00:00Z", "m1", new=1_000_000), line("2026-01-02T12:00:00Z", "m2", new=1_000_000)], [],
-                              "--since", "2026-01-02T11:00:00Z", "--zone", "America/New_York")
+        _, days = self.run_on(
+            [
+                line("2026-01-02T10:00:00Z", "m1", new=1_000_000),
+                line("2026-01-02T12:00:00Z", "m2", new=1_000_000),
+            ],
+            [],
+            "--since",
+            "2026-01-02T11:00:00Z",
+            "--zone",
+            "America/New_York",
+        )
         self.assertEqual(days[0]["calls"], 1)
 
     def test_calls_an_hour_apart_are_not_in_one_hour(self):
-        calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 5)) for at in ("2026-01-02T10:00:00", "2026-01-02T11:00:00")]
+        calls = [
+            (at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 5))
+            for at in ("2026-01-02T10:00:00", "2026-01-02T11:00:00")
+        ]
         self.assertEqual(t.analyse(calls, timezone.utc)["peak"][0], 5)
 
     def test_the_tables_say_which_models_are_missing_from_them(self):
         with tempfile.TemporaryDirectory() as home:
             session = os.path.join(home, "s")
             with open(session + ".jsonl", "w") as file:
-                file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n" + line("2026-01-02T10:01:00Z", "m2", model="claude-new-9", new=5) + "\n")
-            subprocess.run([sys.executable, os.path.join(HERE, "token_spend.py"), "--session", session, "--since", "2026-01-02", "--out", home], capture_output=True)
+                file.write(
+                    line("2026-01-02T10:00:00Z", "m1", new=1000)
+                    + "\n"
+                    + line("2026-01-02T10:01:00Z", "m2", model="claude-new-9", new=5)
+                    + "\n"
+                )
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(HERE, "token_spend.py"),
+                    "--session",
+                    session,
+                    "--since",
+                    "2026-01-02",
+                    "--out",
+                    home,
+                ],
+                capture_output=True,
+            )
             with open(os.path.join(home, "summary.json")) as file:
-                self.assertEqual(json.load(file)[0]["models_without_a_price"], ["claude-new-9"])
+                self.assertEqual(
+                    json.load(file)[0]["models_without_a_price"], ["claude-new-9"]
+                )
 
     def test_an_earlier_model_has_its_own_price(self):
         million = lambda kind: {kind: 1_000_000}
-        self.assertAlmostEqual(sum(t.cost("claude-opus-5", million("input_tokens"))[1]), 5)
-        self.assertAlmostEqual(sum(t.cost("claude-fable-5-1", million("cache_read_input_tokens"))[1]), 0.25)
-        self.assertAlmostEqual(sum(t.cost("claude-fable-5", million("cache_read_input_tokens"))[1]), 1)
-        self.assertAlmostEqual(sum(t.cost("claude-sonnet-5", million("cache_read_input_tokens"))[1]), 0.2)
+        self.assertAlmostEqual(
+            sum(t.cost("claude-opus-5", million("input_tokens"))[1]), 5
+        )
+        self.assertAlmostEqual(
+            sum(t.cost("claude-fable-5-1", million("cache_read_input_tokens"))[1]), 0.25
+        )
+        self.assertAlmostEqual(
+            sum(t.cost("claude-fable-5", million("cache_read_input_tokens"))[1]), 1
+        )
+        self.assertAlmostEqual(
+            sum(t.cost("claude-sonnet-5", million("cache_read_input_tokens"))[1]), 0.2
+        )
 
     def test_a_later_version_is_not_priced_as_an_earlier_one(self):
         self.assertIsNone(t.cost("claude-opus-5-7", {"input_tokens": 1}))
@@ -147,16 +318,33 @@ class Spend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             prices = os.path.join(home, "prices.json")
             with open(prices, "w") as file:
-                json.dump({"house-model": "opus-5-5", "other-model": [1, 1, 1, 1, 1]}, file)
+                json.dump(
+                    {"house-model": "opus-5-5", "other-model": [1, 1, 1, 1, 1]}, file
+                )
             session = os.path.join(home, "s")
             with open(session + ".jsonl", "w") as file:
-                file.write(line("2026-01-02T10:00:00Z", "m1", model="house-model", new=1_000_000) + "\n"
-                           + line("2026-01-02T10:01:00Z", "m2", model="other-model", out=1_000_000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--session", session, "--since", "2026-01-02"], capture_output=True, text=True,
-                                 env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+                file.write(
+                    line(
+                        "2026-01-02T10:00:00Z", "m1", model="house-model", new=1_000_000
+                    )
+                    + "\n"
+                    + line(
+                        "2026-01-02T10:01:00Z", "m2", model="other-model", out=1_000_000
+                    )
+                    + "\n"
+                )
+            ran = subprocess.run(
+                [sys.executable, SCRIPT, "--session", session, "--since", "2026-01-02"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TOKEN_SPEND_PRICES": prices},
+            )
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
             self.assertIn("$5.00 at list price", ran.stdout)
-            self.assertIn(f"priced by {prices}: house-model (as opus-5-5), other-model", ran.stdout)
+            self.assertIn(
+                f"priced by {prices}: house-model (as opus-5-5), other-model",
+                ran.stdout,
+            )
 
     def test_a_price_file_naming_an_unknown_model_is_refused(self):
         with tempfile.TemporaryDirectory() as home:
@@ -165,32 +353,65 @@ class Spend(unittest.TestCase):
                 json.dump({"house-model": "opus-9"}, file)
             with open(os.path.join(home, "s.jsonl"), "w") as file:
                 file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
-                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+            ran = subprocess.run(
+                [
+                    sys.executable,
+                    SCRIPT,
+                    "--session",
+                    os.path.join(home, "s"),
+                    "--since",
+                    "2026-01-02",
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TOKEN_SPEND_PRICES": prices},
+            )
             self.assertNotEqual(ran.returncode, 0)
             self.assertIn("opus-9", ran.stderr)
 
     def test_a_price_file_it_cannot_use_is_refused_by_name(self):
-        for given in ([["house-model", "opus-5-5"]], {"house-model": [True, 1, 1, 1, 1]}, {"house-model": [-1, 1, 1, 1, 1]},
-                      {"opus-5-6": [1, 1, 1, 1, 1]}, {"claude-opus-5-6": [1, 1, 1, 1, 1]}):
+        for given in (
+            [["house-model", "opus-5-5"]],
+            {"house-model": [True, 1, 1, 1, 1]},
+            {"house-model": [-1, 1, 1, 1, 1]},
+        ):
             with self.subTest(given=given), tempfile.TemporaryDirectory() as home:
                 prices = os.path.join(home, "prices.json")
                 with open(prices, "w") as file:
                     json.dump(given, file)
                 with open(os.path.join(home, "s.jsonl"), "w") as file:
                     file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
-                ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
-                                     capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
-                self.assertTrue(ran.stderr.startswith(f"price file {prices}: "), ran.stderr)
+                ran = subprocess.run(
+                    [
+                        sys.executable,
+                        SCRIPT,
+                        "--session",
+                        os.path.join(home, "s"),
+                        "--since",
+                        "2026-01-02",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "TOKEN_SPEND_PRICES": prices},
+                )
+                self.assertTrue(
+                    ran.stderr.startswith(f"price file {prices}: "), ran.stderr
+                )
 
     def test_a_session_is_found_by_the_start_of_its_id(self):
         with tempfile.TemporaryDirectory() as home:
             for name in ("abc123-one", "abd456-two"):
                 os.makedirs(os.path.join(home, "projects", "p"), exist_ok=True)
-                with open(os.path.join(home, "projects", "p", name + ".jsonl"), "w") as file:
+                with open(
+                    os.path.join(home, "projects", "p", name + ".jsonl"), "w"
+                ) as file:
                     file.write(line("2026-01-02T10:00:00Z", name, new=1000) + "\n")
-            run = lambda id: subprocess.run([sys.executable, SCRIPT, "--session", id, "--since", "2026-01-02"], capture_output=True, text=True,
-                                            env={**os.environ, "CLAUDE_CONFIG_DIR": home})
+            run = lambda id: subprocess.run(
+                [sys.executable, SCRIPT, "--session", id, "--since", "2026-01-02"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            )
             self.assertIn("1 calls", run("abc").stdout)
             self.assertIn("2 sessions start with ab", run("ab").stderr)
 
@@ -200,26 +421,146 @@ class Spend(unittest.TestCase):
             os.makedirs(os.path.join(project, "cheap", "subagents"))
             with open(os.path.join(project, "dear.jsonl"), "w") as file:
                 entry = json.loads(line("2026-01-02T10:00:00Z", "d1", new=1_000_000))
-                file.write(json.dumps({**entry, "cwd": "/src/app"}) + "\n" + json.dumps({"type": "custom-title", "customTitle": "fix the build"}) + "\n")
+                file.write(
+                    json.dumps({**entry, "cwd": "/src/app"})
+                    + "\n"
+                    + json.dumps(
+                        {"type": "custom-title", "customTitle": "fix the build"}
+                    )
+                    + "\n"
+                )
             with open(os.path.join(project, "cheap.jsonl"), "w") as file:
                 file.write(line("2026-01-02T10:00:00Z", "c1", new=1000) + "\n")
-            with open(os.path.join(project, "cheap", "subagents", "agent-x.jsonl"), "w") as file:
+            with open(
+                os.path.join(project, "cheap", "subagents", "agent-x.jsonl"), "w"
+            ) as file:
                 file.write(line("2026-01-02T10:05:00Z", "c2", new=1000) + "\n")
             with open(os.path.join(project, "stale.jsonl"), "w") as file:
                 file.write(line("2025-12-01T10:00:00Z", "o1", new=1000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--all", "--since", "2026-01-02"], capture_output=True, text=True,
-                                 env={**os.environ, "CLAUDE_CONFIG_DIR": home})
+            ran = subprocess.run(
+                [sys.executable, SCRIPT, "--all", "--since", "2026-01-02"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            )
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-            rows = [l for l in ran.stdout.splitlines() if l.strip().startswith(("4.00", "0.01"))]
+            rows = [
+                l
+                for l in ran.stdout.splitlines()
+                if l.strip().startswith(("4.00", "0.01"))
+            ]
             self.assertEqual(len(rows), 2, ran.stdout)
             self.assertIn("dear  /src/app  fix the build", rows[0])
             self.assertIn("cheap", rows[1])
             self.assertIn("1", rows[1].split()[2])  # its helper
             self.assertNotIn("stale", ran.stdout)
 
+    def test_every_session_says_how_much_of_its_helpers_ran_on_opus_or_above(self):
+        with tempfile.TemporaryDirectory() as home:
+            project = os.path.join(home, "projects", "p")
+            os.makedirs(os.path.join(project, "s", "subagents"))
+            with open(os.path.join(project, "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n")
+            with open(
+                os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w"
+            ) as file:
+                file.write(
+                    line("2026-01-02T10:01:00Z", "a1", model="claude-opus-5-6", new=750_000)
+                    + "\n"
+                )
+            with open(
+                os.path.join(project, "s", "subagents", "agent-b.jsonl"), "w"
+            ) as file:
+                file.write(
+                    line(
+                        "2026-01-02T10:02:00Z",
+                        "b1",
+                        model="claude-sonnet-5-6",
+                        new=500_000,
+                    )
+                    + "\n"
+                )
+            ran = subprocess.run(
+                [sys.executable, SCRIPT, "--all", "--since", "2026-01-02"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            )
+            [row] = [l for l in ran.stdout.splitlines() if l.strip().startswith("8.00")]
+            self.assertEqual(row.split()[3], "75%", ran.stdout)
+
+    def test_a_price_file_replaces_a_published_price_and_says_so(self):
+        with tempfile.TemporaryDirectory() as home:
+            prices = os.path.join(home, "prices.json")
+            with open(prices, "w") as file:
+                json.dump({"opus-5-6": [1, 1, 1, 1, 1], "house-model": "opus-5-6"}, file)
+            with open(os.path.join(home, "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n"
+                           + line("2026-01-02T10:01:00Z", "m2", model="house-model", new=1_000_000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
+                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+            self.assertIn("$2.00 at list price", ran.stdout, ran.stdout + ran.stderr)
+            self.assertIn("replacing the published price of opus-5-6", ran.stdout)
+
+    def test_a_price_file_adds_a_more_particular_name(self):
+        with tempfile.TemporaryDirectory() as home:
+            prices = os.path.join(home, "prices.json")
+            with open(prices, "w") as file:
+                json.dump({"opus-5-6-house": [1, 1, 1, 1, 1]}, file)
+            with open(os.path.join(home, "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n"
+                           + line("2026-01-02T10:01:00Z", "m2", model="claude-opus-5-6-house", new=1_000_000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
+                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+            self.assertIn("$5.00 at list price", ran.stdout, ran.stdout + ran.stderr)
+            self.assertNotIn("replacing", ran.stdout)
+
+    def test_a_price_that_is_not_finite_is_refused(self):
+        with tempfile.TemporaryDirectory() as home:
+            prices = os.path.join(home, "prices.json")
+            with open(prices, "w") as file:
+                json.dump({"house-model": [float("inf"), 1, 1, 1, 1]}, file)
+            with open(os.path.join(home, "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
+                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+            self.assertTrue(ran.stderr.startswith(f"price file {prices}: "), ran.stderr)
+
+    def test_a_session_whose_chat_is_older_than_the_window_keeps_its_folder_and_name(self):
+        with tempfile.TemporaryDirectory() as home:
+            project = os.path.join(home, "projects", "p")
+            os.makedirs(os.path.join(project, "s", "subagents"))
+            main = os.path.join(project, "s.jsonl")
+            with open(main, "w") as file:
+                entry = json.loads(line("2025-12-01T10:00:00Z", "m1", new=1000))
+                file.write(json.dumps({**entry, "cwd": "/src/app"}) + "\n" + json.dumps({"type": "custom-title", "customTitle": "fix the build"}) + "\n")
+            os.utime(main, (1764583200, 1764583200))  # 2025-12-01
+            with open(os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "a1", new=1000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--all", "--since", "2026-01-02"], capture_output=True, text=True,
+                                 env={**os.environ, "CLAUDE_CONFIG_DIR": home})
+            self.assertIn("s  /src/app  fix the build", ran.stdout, ran.stdout + ran.stderr)
+
+    def test_every_session_says_which_prices_came_from_the_price_file(self):
+        with tempfile.TemporaryDirectory() as home:
+            prices = os.path.join(home, "prices.json")
+            with open(prices, "w") as file:
+                json.dump({"house-model": "opus-5-5"}, file)
+            os.makedirs(os.path.join(home, "projects", "p"))
+            with open(os.path.join(home, "projects", "p", "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", model="house-model", new=1000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--all", "--since", "2026-01-02"], capture_output=True, text=True,
+                                 env={**os.environ, "CLAUDE_CONFIG_DIR": home, "TOKEN_SPEND_PRICES": prices})
+            self.assertIn(f"priced by {prices}: house-model (as opus-5-5)", ran.stdout, ran.stdout + ran.stderr)
+
     def test_hours_are_listed_in_the_order_they_happened(self):
-        calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 1)) for at in ("2026-10-25T00:30:00", "2026-10-25T01:30:00")]
-        hours = [row["hour"] for row in t.analyse(calls, ZoneInfo("Europe/Berlin"))["hours"]]
+        calls = [
+            (at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 1))
+            for at in ("2026-10-25T00:30:00", "2026-10-25T01:30:00")
+        ]
+        hours = [
+            row["hour"] for row in t.analyse(calls, ZoneInfo("Europe/Berlin"))["hours"]
+        ]
         self.assertEqual(hours, ["2026-10-25T02+0200", "2026-10-25T02+0100"])
 
 

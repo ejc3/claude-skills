@@ -27,7 +27,8 @@ A model the pricing page does not list, such as an internal or preview build, go
 `~/.config/token-spend/prices.json`, or the file that `TOKEN_SPEND_PRICES` names. An entry prices a model as a listed
 one, `{"<model>": "opus-5-5"}`, or gives five prices in dollars per million tokens, `{"<model>": [4, 5, 8, 0.2, 20]}`
 (new input, 5-minute cache write, 1-hour cache write, cache read, output). Keep such names out of anything you publish.
-The script prints which models it priced from the file, because those dollars stand in for a price nobody published.
+An entry with a listed name (`"opus-5-6": [...]`) replaces that price, for your own rates. The script prints every
+price it took from the file and which listed prices it replaced.
 
 `--session` takes a folder, a whole id, or the start of an id that only one session has.
 
@@ -45,13 +46,14 @@ A helper keeps nothing between two steps. Everything it has read and done goes a
 | Reading something new | files, output and instructions seen for the first time | whole files, diffs or logs are printed |
 | Writing | answers, code, commands | the part that is work |
 
-A call counts as "loading again" when more than half of over 100,000 tokens had to be written to the cache and it was
-not the conversation's first call. That is a rule of thumb: a helper that reads one huge file can be counted too.
+A call counts as "loading again" when more than half of over 100,000 tokens had to be written to the cache, it was
+not the conversation's first call, and it came longer after the conversation's last call than its cache lasts (5
+minutes, or an hour for a 1-hour cache). A helper that reads one huge file after a long wait can be counted too.
 
 ## The hourly check
 
 1. Run it with `--all --hours 1`. Each line is one session: dollars, the share spent loading expired memories again,
-   helpers, helpers past `--big`, the largest memory, the last call, and the session's id, folder and name. To reach
+   helpers, the share of the helpers' cost on Opus or above, helpers past `--big`, the largest memory, the last call, and the session's id, folder and name. To reach
    one, run `claude --resume <id>` in that folder, or message it from a session on the same machine. On a schedule:
    `0 * * * * python3 ~/.claude/skills/token-spend/scripts/token_spend.py --all --hours 1 >> ~/token-spend.log 2>&1`.
 2. Compare with the limits the person set: dollars an hour, helpers in an hour (the day table's count of those that
@@ -77,7 +79,8 @@ In the order that paid off when a session ran at hundreds of dollars an hour for
   function and print about 40 lines, send long output to a file, hand over at 300,000.
 - **Fewer at once.** Helpers that wait for the same machines let each other's memories expire.
 - **A model named for every helper.** With none named by the call, its agent type or a setting, it runs on the
-  session's own, often the dearest.
+  session's own, often the dearest. When the `on opus` share is high, start the helpers that search, read files,
+  extract or summarize on Sonnet (`model: "sonnet"` in the call) and keep Opus for design, review and hard code.
 - **One message in place of three** to an idle helper. A small question goes to a fresh one.
 
 Judge it by dollars for each landed change (`--repo`), not by dollars alone: that number went from 94 to 13. Changes
