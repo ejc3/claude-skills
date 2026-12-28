@@ -691,50 +691,70 @@ class Spend(unittest.TestCase):
                 ran.stdout + ran.stderr,
             )
 
-    def test_every_session_names_its_findings_and_a_told_file_holds_back_repeats(self):
+    def check(self, home, *more, until="2026-01-02T10:21", chat=None):
+        """Runs the hourly check on one session with every finding but `large`, and returns its line and the output."""
+        project = os.path.join(home, "projects", "p")
+        os.makedirs(os.path.join(project, "s", "subagents"), exist_ok=True)
+        with open(os.path.join(project, "s.jsonl"), "w") as file:
+            file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n")
+            file.write((chat or line("2026-01-02T10:20:30Z", "m2", read=1000)) + "\n")
+        with open(
+            os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w"
+        ) as file:
+            file.write(line("2026-01-02T10:01:00Z", "a1", five=200_000) + "\n")
+            file.write(line("2026-01-02T10:20:00Z", "a2", five=210_000) + "\n")
+        window = ["--since", "2026-01-02", "--until", until]
+        ran = subprocess.run(
+            [sys.executable, SCRIPT, "--all", *window, *more],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+        )
+        [row] = [text for text in ran.stdout.splitlines() if " s  " in text] or [""]
+        return row, ran.stdout + ran.stderr
+
+    def test_a_finding_is_held_back_only_once_its_message_was_sent(self):
         with tempfile.TemporaryDirectory() as home:
-            project = os.path.join(home, "projects", "p")
-            os.makedirs(os.path.join(project, "s", "subagents"))
-            with open(os.path.join(project, "s.jsonl"), "w") as file:
-                file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n")
-            with open(
-                os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w"
-            ) as file:
-                file.write(
-                    line("2026-01-02T10:01:00Z", "a1", five=200_000)
-                    + "\n"
-                    + line("2026-01-02T10:20:00Z", "a2", five=210_000)
-                    + "\n"
-                )
             told = os.path.join(home, "told.json")
-
-            def run():
-                return subprocess.run(
-                    [
-                        sys.executable,
-                        SCRIPT,
-                        "--all",
-                        "--since",
-                        "2026-01-02",
-                        "--until",
-                        "2026-01-03",
-                        "--told",
-                        told,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    env={**os.environ, "CLAUDE_CONFIG_DIR": home},
-                )
-
-            first, second = run(), run()
-            [row] = [text for text in first.stdout.splitlines() if " s  " in text]
-            self.assertIn("reload,opus,memory", row, first.stdout + first.stderr)
-            [row] = [text for text in second.stdout.splitlines() if " s  " in text]
-            self.assertIn(" -  ", row, second.stdout)
-            self.assertIn("left out: s memory,opus,reload", second.stdout)
-            self.assertEqual(
-                sorted(json.load(open(told))["s"]), ["memory", "opus", "reload"]
+            for _ in range(2):  # looking is not telling
+                row, out = self.check(home, "--told", told)
+                self.assertIn("reload,opus,memory", row, out)
+            sent = subprocess.run(
+                [sys.executable, SCRIPT, "--told", told, "--sent", "s:reload,opus"],
+                capture_output=True,
+                text=True,
             )
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            row, out = self.check(home, "--told", told)
+            self.assertIn("  memory  ", row, out)
+            self.assertNotIn("reload", row)
+            self.assertIn("left out: s reload,opus", out)
+
+    def test_a_sent_finding_that_does_not_exist_is_refused(self):
+        with tempfile.TemporaryDirectory() as home:
+            told = os.path.join(home, "told.json")
+            for sent in ("s", "s:", "s:reloads"):
+                with self.subTest(sent=sent):
+                    ran = subprocess.run(
+                        [sys.executable, SCRIPT, "--told", told, "--sent", sent],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertIn("--sent needs", ran.stderr)
+                    self.assertFalse(os.path.exists(told))
+
+    def test_an_idle_session_whose_cache_expired_is_listed_and_not_to_be_messaged(self):
+        with tempfile.TemporaryDirectory() as home:
+            row, out = self.check(home, until="2026-01-02T10:40")
+            self.assertIn("  -  ", row, out)
+            self.assertIn("idle", out)
+            self.assertIn("s reload,opus,memory", out)
+
+    def test_a_chat_on_the_one_hour_cache_is_not_idle_after_twenty_minutes(self):
+        with tempfile.TemporaryDirectory() as home:
+            chat = line("2026-01-02T10:20:30Z", "m2", hour=1000)
+            row, out = self.check(home, until="2026-01-02T10:40", chat=chat)
+            self.assertIn("reload,opus,memory", row, out)
 
     def test_a_session_that_spent_little_has_no_findings(self):
         with tempfile.TemporaryDirectory() as home:
@@ -777,7 +797,7 @@ class Spend(unittest.TestCase):
     def test_checks_that_overlap_keep_each_others_findings(self):
         with tempfile.TemporaryDirectory() as home:
             told = os.path.join(home, "told.json")
-            code = "import sys, token_spend as t\nfor n in range(50): t.not_told([{'session': f'{sys.argv[1]}-{n}', 'findings': ['opus']}], sys.argv[2], 1e9)"
+            code = "import sys, token_spend as t\nfor n in range(50): t.mark_told(sys.argv[2], {f'{sys.argv[1]}-{n}': ['opus']}, 1e9)"
             checks = [
                 subprocess.Popen(
                     [sys.executable, "-c", code, str(who), told],

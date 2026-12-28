@@ -58,7 +58,9 @@ minutes, or an hour for a 1-hour cache). A helper that reads one huge file after
    `0 * * * * python3 ~/.claude/skills/token-spend/scripts/token_spend.py --all --hours 1 >> ~/token-spend.log 2>&1`.
    The `new findings` column names what to act on: `reload` (15% or more of the session's cost), `large` (a helper
    past `--big`), `opus` (half or more of the helpers' cost on Opus or above) and `memory` (the main chat past 400k
-   tokens). With `--told FILE`, findings told to a session in the last 3 hours are left out and the new ones recorded.
+   tokens). With `--told FILE`, findings told to a session in the last 3 hours are left out;
+   after a message arrived, record it with `--told FILE --sent <id>:<finding>,<finding>`. A session listed as idle with
+   an expired cache is not worth a message: reading it would load that whole memory again.
 2. Compare with the limits the person set: dollars an hour, helpers in an hour (the day table's count of those that
    made a call, not how many ran at the same moment), the largest memory. If there are none, ask for them once, and
    start low.

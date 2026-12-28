@@ -254,6 +254,9 @@ def analyse(calls, zone, earlier=(), main=None):
         "models": dict(models),
         "helpers": {k: dict(v) for k, v in helpers.items()},
         "peak": peak,
+        "expires": {
+            who: at + timedelta(seconds=lasts[who]) for who, at in last.items()
+        },
     }
 
 
@@ -375,33 +378,59 @@ def findings_of(row, least):
     return [f for f, has in FINDINGS.items() if row["usd"] >= least and has(row)]
 
 
-def not_told(rows, path, now, hours=3):
-    """Keeps in each row's `new` only the findings not told to its session in the last `hours`, and records them in
-    the file at `path` as told now. Exits on a file it cannot read. Checks that overlap take turns."""
+def told_in(path):
+    """What the told file holds: {session: {finding: when it was told}}. Exits on a file it cannot read."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as file:
+            told = json.load(file)
+    except (OSError, ValueError) as error:
+        sys.exit(f"told file {path}: {error}")
+    if not isinstance(told, dict):
+        sys.exit(f"told file {path}: needs a JSON object of session ids")
+    return told
+
+
+def mark_told(path, sent, now):
+    """Records {session: findings} as told now. Checks that overlap take turns."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path + ".lock", "w") as lock:
         if fcntl:
             fcntl.flock(lock, fcntl.LOCK_EX)  # held until the file is closed
-        told = {}
-        if os.path.exists(path):
-            try:
-                with open(path) as file:
-                    told = json.load(file)
-            except (OSError, ValueError) as error:
-                sys.exit(f"told file {path}: {error}")
-        if not isinstance(told, dict):
-            sys.exit(f"told file {path}: needs a JSON object of session ids")
-        for row in rows:
-            before = told.get(row["session"]) or {}
-            row["new"] = [
-                f for f in row["findings"] if now - before.get(f, 0) >= hours * 3600
-            ]
-            for f in row["new"]:
-                told.setdefault(row["session"], {})[f] = now
+        told = told_in(path)
+        for session, findings in sent.items():
+            told.setdefault(session, {}).update(dict.fromkeys(findings, now))
         written = f"{path}.{os.getpid()}"
         with open(written, "w") as file:
             json.dump(told, file)
         os.replace(written, path)
+
+
+def sent_of(given):
+    """{session: findings} from the --sent arguments, each SESSION:FINDING,FINDING."""
+    sent = {}
+    for text in given:
+        session, _, findings = text.partition(":")
+        findings = findings.split(",")
+        if not session or not set(findings) <= FINDINGS.keys():
+            sys.exit(
+                f"--sent needs SESSION:FINDING,... of {', '.join(FINDINGS)}, not {text}"
+            )
+        sent[session] = findings
+    return sent
+
+
+def sort_findings(rows, least, told, now, hours=3):
+    """Sets each row's findings: `held` were told in the last `hours`, `new` are to be told. An idle session, whose
+    chat's cache has expired, keeps them in `idle`: a message would make it load its whole memory again."""
+    for row in rows:
+        before = told.get(row["session"]) or {}
+        found = findings_of(row, least)
+        row["held"] = [f for f in found if now - before.get(f, 0) < hours * 3600]
+        fresh = [f for f in found if f not in row["held"]]
+        warm = row["expires"] and row["expires"].timestamp() > now
+        row["new"], row["idle"] = (fresh, []) if warm else ([], fresh)
 
 
 def every_session(since, until, zone, pool, big):
@@ -451,6 +480,7 @@ def every_session(since, until, zone, pool, big):
                 "large": sum(v["memory"] > big for v in helpers.values()),
                 "memory": max(v["memory"] for v in found["helpers"].values()),
                 "chat": found["helpers"].get(name, {}).get("memory", 0),
+                "expires": found["expires"].get(name),
             }
         )
     return sorted(rows, key=lambda r: -r["usd"]), unpriced, models
@@ -476,19 +506,18 @@ def print_sessions(rows, zone):
             f"  {r['usd']:7,.2f}  {100 * r['reload'] / (r['usd'] or 1):5.0f}%  {r['helpers']:7}  {dear}  {r['large']:5}  {r['memory'] / 1000:5.0f}k"
             f"  {last:%m-%d %H:%M}  {','.join(r['new']) or '-':12}  {r['session']}  {r['cwd']}  {r['title']}"
         )
-    told = [r for r in rows if set(r["findings"]) - set(r["new"])]
-    if told:
-        print(
-            "told in the last 3 hours, left out: "
-            + ", ".join(
-                f"{r['session'][:8]} {','.join(sorted(set(r['findings']) - set(r['new'])))}"
-                for r in told
-            )
-        )
+    for kind, words in (
+        ("held", "told in the last 3 hours, left out"),
+        ("idle", "idle with an expired cache, for a person to look at"),
+    ):
+        some = [f"{r['session'][:8]} {','.join(r[kind])}" for r in rows if r[kind]]
+        if some:
+            print(f"{words}: {'; '.join(some)}")
     print("reach a session: claude --resume <id> in its folder")
 
 
-def main():
+def asked():
+    """The command line."""
     ask = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -519,7 +548,13 @@ def main():
     ask.add_argument("--branch", default="origin/main")
     ask.add_argument(
         "--told",
-        help="with --all: a file of findings already told; findings told in the last 3 hours are left out of `new`",
+        help="a file of the findings each session was told; with --all, those told in the last 3 hours are left out",
+    )
+    ask.add_argument(
+        "--sent",
+        action="append",
+        metavar="SESSION:FINDING,...",
+        help="after a message arrived: record in the --told file that the session was told these, and stop",
     )
     ask.add_argument(
         "--least",
@@ -532,80 +567,127 @@ def main():
         help="a folder for hours.json, days.json, summary.json (no helper names in them)",
     )
     said = ask.parse_args()
-    zone = ZoneInfo(said.zone)
-    price_file = os.path.expanduser(
-        os.environ.get("TOKEN_SPEND_PRICES") or "~/.config/token-spend/prices.json"
-    )
-    if not os.environ.get("TOKEN_SPEND_PRICES") and not os.path.exists(price_file):
-        price_file = None
-    local = prices_from(price_file) if price_file else {}
-    install(local)
+    if said.sent and not said.told:
+        ask.error("--sent needs --told FILE")
+    return said
 
-    def say_priced_by(models):
-        """Prints which models the price file priced, and returns their names."""
-        by_file = sorted({price_name(m) for m in models} & local.keys())
-        if by_file:
-            print(
-                f"priced by {price_file}: "
-                + ", ".join(
-                    f"{n} (as {local[n]})" if isinstance(local[n], str) else n
-                    for n in by_file
-                )
-                + (
-                    "; replacing the published price of "
-                    + ", ".join(n for n in by_file if n in BUILT_IN)
-                    if set(by_file) & set(BUILT_IN)
-                    else ""
-                )
-            )
-        return by_file
+
+def price_file_of():
+    """The price file: the one TOKEN_SPEND_PRICES names, else the usual one if it is there."""
+    named = os.environ.get("TOKEN_SPEND_PRICES")
+    path = os.path.expanduser(named or "~/.config/token-spend/prices.json")
+    return path if named or os.path.exists(path) else None
+
+
+def say_priced_by(models, price_file, local):
+    """Prints which models the price file priced, and returns their names."""
+    by_file = sorted({price_name(m) for m in models} & local.keys())
+    if by_file:
+        names = (
+            f"{n} (as {local[n]})" if isinstance(local[n], str) else n for n in by_file
+        )
+        replaced = ", ".join(n for n in by_file if n in BUILT_IN)
+        print(
+            f"priced by {price_file}: {', '.join(names)}"
+            + (f"; replacing the published price of {replaced}" if replaced else "")
+        )
+    return by_file
+
+
+def without_price(unpriced):
+    lines = ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items())
+    return f"NOT COUNTED, no price here: {lines}" if lines else ""
+
+
+def window_of(said, zone):
+    """The time asked about: since and until as UTC text, and its end."""
 
     def utc(text):
         then = datetime.fromisoformat(text)  # its own offset holds where it has one
-        return (
-            (then if then.tzinfo else then.replace(tzinfo=zone))
-            .astimezone(timezone.utc)
-            .strftime("%Y-%m-%dT%H:%M:%S")
+        return (then if then.tzinfo else then.replace(tzinfo=zone)).astimezone(
+            timezone.utc
         )
 
-    until = utc(said.until) if said.until else "9999"
-    end = (
-        datetime.fromisoformat(until + "+00:00")
-        if said.until
-        else datetime.now(timezone.utc)
-    )
-    since = (
-        utc(said.since)
-        if said.since
-        else (end - timedelta(hours=said.hours or 24)).strftime("%Y-%m-%dT%H:%M:%S")
-    )
+    form = "%Y-%m-%dT%H:%M:%S"
+    end = utc(said.until) if said.until else datetime.now(timezone.utc)
+    since = utc(said.since) if said.since else end - timedelta(hours=said.hours or 24)
+    return since.strftime(form), end.strftime(form) if said.until else "9999", end
 
-    def words(unpriced):
-        lines = ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items())
-        return f"NOT COUNTED, no price here: {lines}" if lines else ""
 
+def count_landed(days, said, since, until):
+    """Sets how many changes landed on each day."""
+    log = subprocess.run(
+        [
+            "git",
+            "-C",
+            os.path.expanduser(said.repo),
+            "log",
+            said.branch,
+            "--first-parent",
+            f"--since={since}+00:00",
+            "--date=format-local:%Y-%m-%d",
+            "--format=%cd",
+        ]
+        + ([f"--until={until}+00:00"] if said.until else []),
+        env={**os.environ, "TZ": said.zone},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    landed = collections.Counter(log.stdout.split())
+    for row in days:
+        row["landed"] = landed[row["day"]]
+
+
+def write_tables(out, found, summary):
+    """Writes hours.json, days.json and summary.json, dollars to the cent."""
+    for name, value in (
+        ("hours", found["hours"]),
+        ("days", found["days"]),
+        ("summary", [summary]),
+    ):
+        with open(os.path.join(out, name + ".json"), "w") as file:
+            json.dump(
+                [
+                    {
+                        k: round(v, 2) if isinstance(v, float) else v
+                        for k, v in row.items()
+                    }
+                    for row in value
+                ],
+                file,
+            )
+
+
+def main():
+    said = asked()
+    if said.sent:
+        mark_told(
+            os.path.expanduser(said.told),
+            sent_of(said.sent),
+            datetime.now(timezone.utc).timestamp(),
+        )
+        return 0
+    zone = ZoneInfo(said.zone)
+    price_file = price_file_of()
+    local = prices_from(price_file) if price_file else {}
+    install(local)
+    since, until, end = window_of(said, zone)
     with Pool(
         min(4, os.cpu_count() or 1), initializer=install, initargs=(local,)
     ) as pool:
         if said.all:
             rows, unpriced, models = every_session(since, until, zone, pool, said.big)
-            for r in rows:
-                r["findings"] = findings_of(r, said.least)
-                r["new"] = list(r["findings"])
-            if said.told:
-                not_told(
-                    rows,
-                    os.path.expanduser(said.told),
-                    datetime.now(timezone.utc).timestamp(),
-                )
+            told = told_in(os.path.expanduser(said.told)) if said.told else {}
+            sort_findings(rows, said.least, told, end.timestamp())
             print_sessions(rows, zone)
-            say_priced_by(models)
+            say_priced_by(models, price_file, local)
             if unpriced:
-                print("\n" + words(unpriced))
+                print("\n" + without_price(unpriced))
             return 1 if unpriced else 0
         folder = session_folder(said.session)
         calls, unpriced, earlier, _ = session_calls(folder, since, until, pool)
-    missed = words(unpriced)
+    missed = without_price(unpriced)
     if not calls:
         sys.exit(missed or "no calls in that time")
     main_name = os.path.basename(folder)
@@ -624,7 +706,7 @@ def main():
             for m, v in sorted(found["models"].items(), key=lambda i: -i[1])
         )
     )
-    by_file = say_priced_by(found["models"])
+    by_file = say_priced_by(found["models"], price_file, local)
     peak, ended = found["peak"]
     if ended:
         print(
@@ -639,27 +721,7 @@ def main():
         f"helpers past {said.big:,} tokens: {len(large)} of {len(found['helpers'].keys() - {main_name})}, ${sum(row['usd'] for row in large):,.2f}"
     )
     if said.repo:
-        log = subprocess.run(
-            [
-                "git",
-                "-C",
-                os.path.expanduser(said.repo),
-                "log",
-                said.branch,
-                "--first-parent",
-                f"--since={since}+00:00",
-                "--date=format-local:%Y-%m-%d",
-                "--format=%cd",
-            ]
-            + ([f"--until={until}+00:00"] if said.until else []),
-            env={**os.environ, "TZ": said.zone},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        landed = collections.Counter(log.stdout.split())
-        for row in found["days"]:
-            row["landed"] = landed[row["day"]]
+        count_landed(found["days"], said, since, until)
     print(
         "\nday         dollars  reload  helpers"
         + ("  landed  dollars each" if said.repo else "")
@@ -699,22 +761,7 @@ def main():
             "large_usd": round(sum(row["usd"] for row in large), 2),
             "conversations": len(found["helpers"]),
         }
-        for name, value in (
-            ("hours", found["hours"]),
-            ("days", found["days"]),
-            ("summary", [summary]),
-        ):
-            with open(os.path.join(out, name + ".json"), "w") as file:
-                json.dump(
-                    [
-                        {
-                            k: round(v, 2) if isinstance(v, float) else v
-                            for k, v in row.items()
-                        }
-                        for row in value
-                    ],
-                    file,
-                )
+        write_tables(out, found, summary)
         print(f"\nwrote hours.json, days.json and summary.json to {out}")
     return 1 if unpriced else 0
 
