@@ -2,11 +2,12 @@
 """What a Claude Code session and its helpers cost at list price, and why: by hour, by day, by kind of cost, by helper.
 
     token_spend.py                                the last 24 hours of the session this runs in
-    token_spend.py --hours 1                      the hourly check
+    token_spend.py --all --hours 1                every session on this machine with its findings: the hourly check
     token_spend.py --since 2026-01-05 --zone America/New_York --repo ~/src/app --out /tmp/spend
 
-Reads only the token counts in the session's own records (~/.claude/projects/<project>/<session>.jsonl and the helpers'
-files beside it). List price is a yardstick, not a bill: a subscription is not charged by it.
+Reads the token counts in the records under ~/.claude/projects (a session's <session>.jsonl and its helpers' files
+beside it), and the session's folder and name and each helper's description. It prints no conversation text. List
+price is a yardstick, not a bill.
 """
 
 import argparse
@@ -188,7 +189,10 @@ def analyse(calls, zone, earlier=(), main=None):
     hours, days, helpers = (collections.defaultdict(box) for _ in range(3))
     models, seen = box(), collections.defaultdict(set)
     known, window, start, total, peak = set(earlier), [], 0, 0.0, (0.0, None)
-    last, lasts = {}, {}  # each conversation's last call, and how long its cache lasts (5 minutes or an hour)
+    last, lasts = (
+        {},
+        {},
+    )  # each conversation's last call, and how long its cache lasts (5 minutes or an hour)
     for at, who, model, tokens, dollars in calls:
         then = datetime.fromisoformat(at).replace(tzinfo=timezone.utc)
         local, spent = then.astimezone(zone), sum(dollars)
@@ -309,7 +313,10 @@ def session_calls(folder, since, until, pool):
     for part, missing, before, said in pool.imap(
         calls_of, [(f, since, until) for f in files]
     ):
-        for key, value in said.items():  # the main chat's first, a helper's fills what it lacks
+        for (
+            key,
+            value,
+        ) in said.items():  # the main chat's first, a helper's fills what it lacks
             about.setdefault(key, value)
         unpriced += missing
         earlier.add(before)
@@ -337,6 +344,42 @@ def about_of(file):
             if entry.get("cwd"):
                 about["cwd"] = entry["cwd"]
     return about
+
+
+# The findings the hourly check acts on, from a row of every_session.
+FINDINGS = {
+    "reload": lambda r: r["reload"] >= 0.15 * r["usd"],
+    "large": lambda r: r["large"] > 0,
+    "opus": lambda r: (r["dear"] or 0) >= 0.5,
+    "memory": lambda r: r["chat"] > 400_000,
+}
+
+
+def findings_of(row, least):
+    """The findings of a session that spent at least `least` dollars in the time."""
+    return [f for f, has in FINDINGS.items() if row["usd"] >= least and has(row)]
+
+
+def not_told(rows, path, now, hours=3):
+    """Keeps in each row's `new` only the findings not told to its session in the last `hours`, and records them in
+    the file at `path` as told now. Exits on a file it cannot read."""
+    try:
+        told = json.load(open(path)) if os.path.exists(path) else {}
+    except (OSError, ValueError) as error:
+        sys.exit(f"told file {path}: {error}")
+    if not isinstance(told, dict):
+        sys.exit(f"told file {path}: needs a JSON object of session ids")
+    for row in rows:
+        before = told.get(row["session"]) or {}
+        row["new"] = [
+            f for f in row["findings"] if now - before.get(f, 0) >= hours * 3600
+        ]
+        for f in row["new"]:
+            told.setdefault(row["session"], {})[f] = now
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + ".new", "w") as file:
+        json.dump(told, file)
+    os.replace(path + ".new", path)
 
 
 def every_session(since, until, zone, pool, big):
@@ -385,6 +428,7 @@ def every_session(since, until, zone, pool, big):
                 else None,
                 "large": sum(v["memory"] > big for v in helpers.values()),
                 "memory": max(v["memory"] for v in found["helpers"].values()),
+                "chat": found["helpers"].get(name, {}).get("memory", 0),
             }
         )
     return sorted(rows, key=lambda r: -r["usd"]), unpriced, models
@@ -420,6 +464,16 @@ def main():
     )
     ask.add_argument("--branch", default="origin/main")
     ask.add_argument(
+        "--told",
+        help="with --all: a file of findings already told; findings told in the last 3 hours are left out of `new`",
+    )
+    ask.add_argument(
+        "--least",
+        type=float,
+        default=1.0,
+        help="with --all: a session with findings spent at least so many dollars in the time (1)",
+    )
+    ask.add_argument(
         "--out",
         help="a folder for hours.json, days.json, summary.json (no helper names in them)",
     )
@@ -452,7 +506,6 @@ def main():
             )
         return by_file
 
-
     def utc(text):
         then = datetime.fromisoformat(text)  # its own offset holds where it has one
         return (
@@ -482,15 +535,22 @@ def main():
         min(4, os.cpu_count() or 1), initializer=install, initargs=(local,)
     ) as pool:
         if said.all:
-            rows, unpriced, models = every_session(
-                since, until, zone, pool, said.big
-            )
+            rows, unpriced, models = every_session(since, until, zone, pool, said.big)
+            for r in rows:
+                r["findings"] = findings_of(r, said.least)
+                r["new"] = list(r["findings"])
+            if said.told:
+                not_told(
+                    rows,
+                    os.path.expanduser(said.told),
+                    datetime.now(timezone.utc).timestamp(),
+                )
             total, reload = sum(r["usd"] for r in rows), sum(r["reload"] for r in rows)
             print(
                 f"${total:,.2f} at list price in {len(rows)} sessions, {100 * reload / (total or 1):.0f}% of it loading expired memories again"
             )
             print(
-                "  dollars  reload  helpers  on opus  large  memory  last call  session, its folder and name (claude --resume <id> in that folder)"
+                "  dollars  reload  helpers  on opus  large  memory  last call  new findings  session, its folder and name"
             )
             for r in rows:
                 last = (
@@ -503,8 +563,18 @@ def main():
                 )
                 print(
                     f"  {r['usd']:7,.2f}  {100 * r['reload'] / (r['usd'] or 1):5.0f}%  {r['helpers']:7}  {dear}  {r['large']:5}  {r['memory'] / 1000:5.0f}k"
-                    f"  {last:%m-%d %H:%M}  {r['session']}  {r['cwd']}  {r['title']}"
+                    f"  {last:%m-%d %H:%M}  {','.join(r['new']) or '-':12}  {r['session']}  {r['cwd']}  {r['title']}"
                 )
+            told = [r for r in rows if set(r["findings"]) - set(r["new"])]
+            if told:
+                print(
+                    "told in the last 3 hours, left out: "
+                    + ", ".join(
+                        f"{r['session'][:8]} {','.join(sorted(set(r['findings']) - set(r['new'])))}"
+                        for r in told
+                    )
+                )
+            print("reach a session: claude --resume <id> in its folder")
             say_priced_by(models)
             if unpriced:
                 print("\n" + words(unpriced))

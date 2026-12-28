@@ -99,15 +99,54 @@ class Spend(unittest.TestCase):
         self.assertEqual((day["usd"], day["helpers"], day["calls"]), (3.16, 1, 4))
 
     def test_a_large_write_onto_a_warm_cache_is_not_a_reload(self):
-        calls = [("2026-01-02T10:00:00", "h", "claude-opus-5-6", (0, 50_000, 0, 0, 0), t.cost("claude-opus-5-6", {"cache_creation_input_tokens": 50_000})[1]),
-                 ("2026-01-02T10:00:30", "h", "claude-opus-5-6", (0, 60_000, 0, 50_000, 0),
-                  t.cost("claude-opus-5-6", {"cache_creation_input_tokens": 60_000, "cache_read_input_tokens": 50_000})[1])]
+        calls = [
+            (
+                "2026-01-02T10:00:00",
+                "h",
+                "claude-opus-5-6",
+                (0, 50_000, 0, 0, 0),
+                t.cost("claude-opus-5-6", {"cache_creation_input_tokens": 50_000})[1],
+            ),
+            (
+                "2026-01-02T10:00:30",
+                "h",
+                "claude-opus-5-6",
+                (0, 60_000, 0, 50_000, 0),
+                t.cost(
+                    "claude-opus-5-6",
+                    {
+                        "cache_creation_input_tokens": 60_000,
+                        "cache_read_input_tokens": 50_000,
+                    },
+                )[1],
+            ),
+        ]
         self.assertEqual(t.analyse(calls, timezone.utc)["days"][0]["reloads"], 0)
 
     def test_a_one_hour_cache_has_not_expired_after_ten_minutes(self):
-        calls = [("2026-01-02T10:00:00", "h", "claude-opus-5-6", (0, 0, 200_000, 0, 0), (0, 0, 1.6, 0, 0)),
-                 ("2026-01-02T10:10:00", "h", "claude-opus-5-6", (0, 0, 210_000, 0, 0), (0, 0, 1.68, 0, 0)),
-                 ("2026-01-02T11:20:00", "h", "claude-opus-5-6", (0, 0, 220_000, 0, 0), (0, 0, 1.76, 0, 0))]
+        calls = [
+            (
+                "2026-01-02T10:00:00",
+                "h",
+                "claude-opus-5-6",
+                (0, 0, 200_000, 0, 0),
+                (0, 0, 1.6, 0, 0),
+            ),
+            (
+                "2026-01-02T10:10:00",
+                "h",
+                "claude-opus-5-6",
+                (0, 0, 210_000, 0, 0),
+                (0, 0, 1.68, 0, 0),
+            ),
+            (
+                "2026-01-02T11:20:00",
+                "h",
+                "claude-opus-5-6",
+                (0, 0, 220_000, 0, 0),
+                (0, 0, 1.76, 0, 0),
+            ),
+        ]
         self.assertEqual(t.analyse(calls, timezone.utc)["days"][0]["reloads"], 1)
 
     def test_a_helper_at_work_before_the_window_is_not_new_in_it(self):
@@ -465,7 +504,12 @@ class Spend(unittest.TestCase):
                 os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w"
             ) as file:
                 file.write(
-                    line("2026-01-02T10:01:00Z", "a1", model="claude-opus-5-6", new=750_000)
+                    line(
+                        "2026-01-02T10:01:00Z",
+                        "a1",
+                        model="claude-opus-5-6",
+                        new=750_000,
+                    )
                     + "\n"
                 )
             with open(
@@ -493,12 +537,31 @@ class Spend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             prices = os.path.join(home, "prices.json")
             with open(prices, "w") as file:
-                json.dump({"opus-5-6": [1, 1, 1, 1, 1], "house-model": "opus-5-6"}, file)
+                json.dump(
+                    {"opus-5-6": [1, 1, 1, 1, 1], "house-model": "opus-5-6"}, file
+                )
             with open(os.path.join(home, "s.jsonl"), "w") as file:
-                file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n"
-                           + line("2026-01-02T10:01:00Z", "m2", model="house-model", new=1_000_000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
-                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+                file.write(
+                    line("2026-01-02T10:00:00Z", "m1", new=1_000_000)
+                    + "\n"
+                    + line(
+                        "2026-01-02T10:01:00Z", "m2", model="house-model", new=1_000_000
+                    )
+                    + "\n"
+                )
+            ran = subprocess.run(
+                [
+                    sys.executable,
+                    SCRIPT,
+                    "--session",
+                    os.path.join(home, "s"),
+                    "--since",
+                    "2026-01-02",
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TOKEN_SPEND_PRICES": prices},
+            )
             self.assertIn("$2.00 at list price", ran.stdout, ran.stdout + ran.stderr)
             self.assertIn("replacing the published price of opus-5-6", ran.stdout)
 
@@ -508,10 +571,30 @@ class Spend(unittest.TestCase):
             with open(prices, "w") as file:
                 json.dump({"opus-5-6-house": [1, 1, 1, 1, 1]}, file)
             with open(os.path.join(home, "s.jsonl"), "w") as file:
-                file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n"
-                           + line("2026-01-02T10:01:00Z", "m2", model="claude-opus-5-6-house", new=1_000_000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
-                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+                file.write(
+                    line("2026-01-02T10:00:00Z", "m1", new=1_000_000)
+                    + "\n"
+                    + line(
+                        "2026-01-02T10:01:00Z",
+                        "m2",
+                        model="claude-opus-5-6-house",
+                        new=1_000_000,
+                    )
+                    + "\n"
+                )
+            ran = subprocess.run(
+                [
+                    sys.executable,
+                    SCRIPT,
+                    "--session",
+                    os.path.join(home, "s"),
+                    "--since",
+                    "2026-01-02",
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TOKEN_SPEND_PRICES": prices},
+            )
             self.assertIn("$5.00 at list price", ran.stdout, ran.stdout + ran.stderr)
             self.assertNotIn("replacing", ran.stdout)
 
@@ -522,24 +605,52 @@ class Spend(unittest.TestCase):
                 json.dump({"house-model": [float("inf"), 1, 1, 1, 1]}, file)
             with open(os.path.join(home, "s.jsonl"), "w") as file:
                 file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
-                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+            ran = subprocess.run(
+                [
+                    sys.executable,
+                    SCRIPT,
+                    "--session",
+                    os.path.join(home, "s"),
+                    "--since",
+                    "2026-01-02",
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TOKEN_SPEND_PRICES": prices},
+            )
             self.assertTrue(ran.stderr.startswith(f"price file {prices}: "), ran.stderr)
 
-    def test_a_session_whose_chat_is_older_than_the_window_keeps_its_folder_and_name(self):
+    def test_a_session_whose_chat_is_older_than_the_window_keeps_its_folder_and_name(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as home:
             project = os.path.join(home, "projects", "p")
             os.makedirs(os.path.join(project, "s", "subagents"))
             main = os.path.join(project, "s.jsonl")
             with open(main, "w") as file:
                 entry = json.loads(line("2025-12-01T10:00:00Z", "m1", new=1000))
-                file.write(json.dumps({**entry, "cwd": "/src/app"}) + "\n" + json.dumps({"type": "custom-title", "customTitle": "fix the build"}) + "\n")
+                file.write(
+                    json.dumps({**entry, "cwd": "/src/app"})
+                    + "\n"
+                    + json.dumps(
+                        {"type": "custom-title", "customTitle": "fix the build"}
+                    )
+                    + "\n"
+                )
             os.utime(main, (1764583200, 1764583200))  # 2025-12-01
-            with open(os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w") as file:
+            with open(
+                os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w"
+            ) as file:
                 file.write(line("2026-01-02T10:00:00Z", "a1", new=1000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--all", "--since", "2026-01-02"], capture_output=True, text=True,
-                                 env={**os.environ, "CLAUDE_CONFIG_DIR": home})
-            self.assertIn("s  /src/app  fix the build", ran.stdout, ran.stdout + ran.stderr)
+            ran = subprocess.run(
+                [sys.executable, SCRIPT, "--all", "--since", "2026-01-02"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            )
+            self.assertIn(
+                "s  /src/app  fix the build", ran.stdout, ran.stdout + ran.stderr
+            )
 
     def test_every_session_says_which_prices_came_from_the_price_file(self):
         with tempfile.TemporaryDirectory() as home:
@@ -548,10 +659,86 @@ class Spend(unittest.TestCase):
                 json.dump({"house-model": "opus-5-5"}, file)
             os.makedirs(os.path.join(home, "projects", "p"))
             with open(os.path.join(home, "projects", "p", "s.jsonl"), "w") as file:
-                file.write(line("2026-01-02T10:00:00Z", "m1", model="house-model", new=1000) + "\n")
-            ran = subprocess.run([sys.executable, SCRIPT, "--all", "--since", "2026-01-02"], capture_output=True, text=True,
-                                 env={**os.environ, "CLAUDE_CONFIG_DIR": home, "TOKEN_SPEND_PRICES": prices})
-            self.assertIn(f"priced by {prices}: house-model (as opus-5-5)", ran.stdout, ran.stdout + ran.stderr)
+                file.write(
+                    line("2026-01-02T10:00:00Z", "m1", model="house-model", new=1000)
+                    + "\n"
+                )
+            ran = subprocess.run(
+                [sys.executable, SCRIPT, "--all", "--since", "2026-01-02"],
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "CLAUDE_CONFIG_DIR": home,
+                    "TOKEN_SPEND_PRICES": prices,
+                },
+            )
+            self.assertIn(
+                f"priced by {prices}: house-model (as opus-5-5)",
+                ran.stdout,
+                ran.stdout + ran.stderr,
+            )
+
+    def test_every_session_names_its_findings_and_a_told_file_holds_back_repeats(self):
+        with tempfile.TemporaryDirectory() as home:
+            project = os.path.join(home, "projects", "p")
+            os.makedirs(os.path.join(project, "s", "subagents"))
+            with open(os.path.join(project, "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1_000_000) + "\n")
+            with open(
+                os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w"
+            ) as file:
+                file.write(
+                    line("2026-01-02T10:01:00Z", "a1", five=200_000)
+                    + "\n"
+                    + line("2026-01-02T10:20:00Z", "a2", five=210_000)
+                    + "\n"
+                )
+            told = os.path.join(home, "told.json")
+            run = lambda: subprocess.run(
+                [
+                    sys.executable,
+                    SCRIPT,
+                    "--all",
+                    "--since",
+                    "2026-01-02",
+                    "--until",
+                    "2026-01-03",
+                    "--told",
+                    told,
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            )
+            first, second = run(), run()
+            [row] = [l for l in first.stdout.splitlines() if " s  " in l]
+            self.assertIn("reload,opus,memory", row, first.stdout + first.stderr)
+            [row] = [l for l in second.stdout.splitlines() if " s  " in l]
+            self.assertIn(" -  ", row, second.stdout)
+            self.assertIn("left out: s memory,opus,reload", second.stdout)
+            self.assertEqual(
+                sorted(json.load(open(told))["s"]), ["memory", "opus", "reload"]
+            )
+
+    def test_a_session_that_spent_little_has_no_findings(self):
+        with tempfile.TemporaryDirectory() as home:
+            project = os.path.join(home, "projects", "p")
+            os.makedirs(os.path.join(project, "s", "subagents"))
+            with open(os.path.join(project, "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
+            with open(
+                os.path.join(project, "s", "subagents", "agent-a.jsonl"), "w"
+            ) as file:
+                file.write(line("2026-01-02T10:01:00Z", "a1", new=1000) + "\n")
+            ran = subprocess.run(
+                [sys.executable, SCRIPT, "--all", "--since", "2026-01-02"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            )
+            [row] = [l for l in ran.stdout.splitlines() if " s  " in l]
+            self.assertIn(" -  ", row, ran.stdout)
 
     def test_hours_are_listed_in_the_order_they_happened(self):
         calls = [
