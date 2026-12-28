@@ -102,7 +102,7 @@ def analyse(calls, zone, earlier=(), main=None):
         models[model] += spent
         window.append((then, spent))
         total += spent
-        while window[start][0] < then - timedelta(hours=1):
+        while window[start][0] <= then - timedelta(hours=1):
             total -= window[start][1]
             start += 1
         if total > peak[0]:
@@ -208,7 +208,7 @@ def main():
     if said.out:
         out = os.path.expanduser(said.out)
         os.makedirs(out, exist_ok=True)
-        summary = {"usd": round(total, 2), "peak_usd": round(peak, 2), "peak_until": ended and ended.isoformat(), "large": len(large),
+        summary = {"usd": round(total, 2), "models_without_a_price": sorted(unpriced), "peak_usd": round(peak, 2), "peak_until": ended and ended.isoformat(), "large": len(large),
                    "large_usd": round(sum(row["usd"] for row in large), 2), "conversations": len(found["helpers"])}
         for name, value in (("hours", found["hours"]), ("days", found["days"]), ("summary", [summary])):
             with open(os.path.join(out, name + ".json"), "w") as file:

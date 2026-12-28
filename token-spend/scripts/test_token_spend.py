@@ -114,6 +114,19 @@ class Spend(unittest.TestCase):
                               "--since", "2026-01-02T11:00:00Z", "--zone", "America/New_York")
         self.assertEqual(days[0]["calls"], 1)
 
+    def test_calls_an_hour_apart_are_not_in_one_hour(self):
+        calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 5)) for at in ("2026-01-02T10:00:00", "2026-01-02T11:00:00")]
+        self.assertEqual(t.analyse(calls, timezone.utc)["peak"][0], 5)
+
+    def test_the_tables_say_which_models_are_missing_from_them(self):
+        with tempfile.TemporaryDirectory() as home:
+            session = os.path.join(home, "s")
+            with open(session + ".jsonl", "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n" + line("2026-01-02T10:01:00Z", "m2", model="claude-new-9", new=5) + "\n")
+            subprocess.run([sys.executable, os.path.join(HERE, "token_spend.py"), "--session", session, "--since", "2026-01-02", "--out", home], capture_output=True)
+            with open(os.path.join(home, "summary.json")) as file:
+                self.assertEqual(json.load(file)[0]["models_without_a_price"], ["claude-new-9"])
+
 
 if __name__ == "__main__":
     unittest.main()
