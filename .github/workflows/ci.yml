@@ -81,3 +81,17 @@ jobs:
             grep -qE '^# pass [1-9]' "$log"
             grep -qx '# fail 0' "$log"
           done
+
+  token-spend:
+    name: token-spend (tests)
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Its tests pass, and there are some
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s token-spend/scripts 2>&1 | tee "$RUNNER_TEMP/tests"
+          grep -qE '^Ran [1-9][0-9]* tests' "$RUNNER_TEMP/tests"
