@@ -1,0 +1,85 @@
+---
+name: token-spend
+description: Find out what a Claude Code session and its helpers (subagents) cost at list price, and why, from the session's own records. Use when someone asks what a session or a day cost, why usage limits run out, how spend splits by model or helper, for an hourly spend check with limits, or for a page that explains an expensive day.
+---
+
+# Token spend
+
+`scripts/token_spend.py` reads the token counts Claude Code keeps on this machine
+(`~/.claude/projects/<project>/<session>.jsonl` and the helpers' files in the folder beside it), prices every call at
+list price, and says where the money went. It sends nothing anywhere and prints no message text; a helper is named by
+the short description it was started with. Fees charged per search (web search) are not counted.
+
+```sh
+S=~/.claude/skills/token-spend/scripts/token_spend.py
+python3 $S                                   # this session, the last 24 hours
+python3 $S --hours 1                         # the hourly check
+python3 $S --session <id> --since 2026-01-05 --until 2026-01-06 --zone America/New_York \
+  --repo ~/src/app --out /tmp/spend          # one day, dollars for each landed change, tables as JSON
+```
+
+A line starting `NOT COUNTED` (and exit 1) means a model has no price in the script:
+add it from the [pricing page](https://platform.claude.com/docs/en/about-claude/pricing), or the total is too low.
+Check the prices there before you quote a number: the script names the day they were read.
+
+**List price is a yardstick, not a bill.** On a subscription the thing that runs out is the usage limit. Say so
+whenever you give someone a dollar figure, and say which sessions it covers: the script counts one.
+
+## What the four kinds of cost mean
+
+A helper keeps nothing between two steps. Everything it has read and done goes along again with each one.
+
+| Kind | What it is | When it is large |
+|---|---|---|
+| Loading an expired memory again | the cached copy ran out while the helper waited, so all of it was written anew at full price | helpers wait on builds, reviews or each other for longer than the cache lasts; idle ones are woken for small remarks |
+| Rereading memory at each step | the cached copy, read at a small fraction of the price | memories are large, or many small steps are taken with a large one |
+| Reading something new | files, output and instructions seen for the first time | whole files, diffs or logs are printed |
+| Writing | answers, code, commands | the part that is work |
+
+A call counts as "loading again" when more than half of over 100,000 tokens had to be written to the cache and it was
+not the conversation's first call. That is a rule of thumb: a helper that reads one huge file can be counted too.
+
+## The hourly check
+
+1. Run it with `--hours 1`.
+2. Compare with the limits the person set: dollars an hour, helpers in an hour (the day table's count of those that
+   made a call, not how many ran at the same moment), the largest memory. If there are none, ask for them once, and
+   start low.
+3. **Over the dollars:** no new helper on the most expensive model until it is back under.
+4. **A helper over the memory limit:** at its next clean point it commits and pushes, writes down what is done, what is
+   proven, what is next and which traps it met, and stops. A fresh one goes on from that note.
+5. **Room left:** it goes to the next most important work.
+6. Tell the person one line: this hour against the last check's, and what you did about it.
+
+Your own conversation counts too, and is often the dearest one in a quiet hour: join calls, and don't answer a
+notice that changes nothing.
+
+## What brings the cost down
+
+In the order that paid off when a session ran at hundreds of dollars an hour for three days:
+
+- **A longer cache** where helpers wait a lot. An hour's copy costs more to write than five minutes' (twice the input
+  price against 1.25 times), and is far cheaper than loading a large memory again.
+- **A limit on memory.** In that session 8 % of the helpers grew past 500,000 tokens and made up 64 % of what helpers
+  cost, half of them within three hours. An hourly check finds such a helper late, so put it in the brief: search for the
+  function and print about 40 lines, send long output to a file, hand over at 300,000.
+- **Fewer at once.** Helpers that wait for the same machines let each other's memories expire.
+- **A model named for every helper.** With none named by the call, its agent type or a setting, it runs on the
+  session's own, often the dearest.
+- **One message in place of three** to an idle helper. A small question goes to a fresh one.
+
+Judge it by dollars for each landed change (`--repo`), not by dollars alone: that number went from 94 to 13. Changes
+differ in size, so read it over days.
+
+## A page that explains an expensive day
+
+Run with `--out`, then build the page from `hours.json`, `days.json` and `summary.json`. What readers needed:
+
+- first the dearest 60 minutes, and the same number for an ordinary day beside it;
+- a bar for each hour, stacked by the four kinds, with the expired memories in the colour that stands out;
+- what went wrong, a short paragraph for each cause with its own number, then what was changed;
+- what is still not good, in the same plain words.
+
+Look each cause up in the records before you write it down. In the case above the notes said that helpers had "lived
+for days"; the records showed about three hours, and memories that grew too fast. The tables hold no helper names; the printed
+list does, so read it before you share it.
