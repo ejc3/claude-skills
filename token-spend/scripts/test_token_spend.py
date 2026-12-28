@@ -8,6 +8,11 @@ sys.path.insert(0, HERE)
 import token_spend as t
 
 SCRIPT = os.path.join(HERE, "token_spend.py")
+# The tests price only what the script knows, whatever price file the machine running them has.
+NO_PRICES = os.path.join(tempfile.mkdtemp(), "prices.json")
+with open(NO_PRICES, "w") as file:
+    file.write("{}")
+os.environ["TOKEN_SPEND_PRICES"] = NO_PRICES
 
 
 def line(at, id, model="claude-opus-5-6", new=0, five=0, hour=0, read=0, out=0):
@@ -126,6 +131,73 @@ class Spend(unittest.TestCase):
             subprocess.run([sys.executable, os.path.join(HERE, "token_spend.py"), "--session", session, "--since", "2026-01-02", "--out", home], capture_output=True)
             with open(os.path.join(home, "summary.json")) as file:
                 self.assertEqual(json.load(file)[0]["models_without_a_price"], ["claude-new-9"])
+
+    def test_an_earlier_model_has_its_own_price(self):
+        million = lambda kind: {kind: 1_000_000}
+        self.assertAlmostEqual(sum(t.cost("claude-opus-5", million("input_tokens"))[1]), 5)
+        self.assertAlmostEqual(sum(t.cost("claude-fable-5-1", million("cache_read_input_tokens"))[1]), 0.25)
+        self.assertAlmostEqual(sum(t.cost("claude-fable-5", million("cache_read_input_tokens"))[1]), 1)
+        self.assertAlmostEqual(sum(t.cost("claude-sonnet-5", million("cache_read_input_tokens"))[1]), 0.2)
+
+    def test_a_later_version_is_not_priced_as_an_earlier_one(self):
+        self.assertIsNone(t.cost("claude-opus-5-7", {"input_tokens": 1}))
+        self.assertIsNotNone(t.cost("claude-haiku-4-5-20251001", {"input_tokens": 1}))
+
+    def test_a_price_file_prices_a_model_the_script_does_not_know(self):
+        with tempfile.TemporaryDirectory() as home:
+            prices = os.path.join(home, "prices.json")
+            with open(prices, "w") as file:
+                json.dump({"house-model": "opus-5-5", "other-model": [1, 1, 1, 1, 1]}, file)
+            session = os.path.join(home, "s")
+            with open(session + ".jsonl", "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", model="house-model", new=1_000_000) + "\n"
+                           + line("2026-01-02T10:01:00Z", "m2", model="other-model", out=1_000_000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--session", session, "--since", "2026-01-02"], capture_output=True, text=True,
+                                 env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertIn("$5.00 at list price", ran.stdout)
+            self.assertIn(f"priced by {prices}: house-model (as opus-5-5), other-model", ran.stdout)
+
+    def test_a_price_file_naming_an_unknown_model_is_refused(self):
+        with tempfile.TemporaryDirectory() as home:
+            prices = os.path.join(home, "prices.json")
+            with open(prices, "w") as file:
+                json.dump({"house-model": "opus-9"}, file)
+            with open(os.path.join(home, "s.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
+                                 capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+            self.assertNotEqual(ran.returncode, 0)
+            self.assertIn("opus-9", ran.stderr)
+
+    def test_a_price_file_it_cannot_use_is_refused_by_name(self):
+        for given in ([["house-model", "opus-5-5"]], {"house-model": [True, 1, 1, 1, 1]}, {"house-model": [-1, 1, 1, 1, 1]},
+                      {"opus-5-6": [1, 1, 1, 1, 1]}):
+            with self.subTest(given=given), tempfile.TemporaryDirectory() as home:
+                prices = os.path.join(home, "prices.json")
+                with open(prices, "w") as file:
+                    json.dump(given, file)
+                with open(os.path.join(home, "s.jsonl"), "w") as file:
+                    file.write(line("2026-01-02T10:00:00Z", "m1", new=1000) + "\n")
+                ran = subprocess.run([sys.executable, SCRIPT, "--session", os.path.join(home, "s"), "--since", "2026-01-02"],
+                                     capture_output=True, text=True, env={**os.environ, "TOKEN_SPEND_PRICES": prices})
+                self.assertTrue(ran.stderr.startswith(f"price file {prices}: "), ran.stderr)
+
+    def test_a_session_is_found_by_the_start_of_its_id(self):
+        with tempfile.TemporaryDirectory() as home:
+            for name in ("abc123-one", "abd456-two"):
+                os.makedirs(os.path.join(home, "projects", "p"), exist_ok=True)
+                with open(os.path.join(home, "projects", "p", name + ".jsonl"), "w") as file:
+                    file.write(line("2026-01-02T10:00:00Z", name, new=1000) + "\n")
+            run = lambda id: subprocess.run([sys.executable, SCRIPT, "--session", id, "--since", "2026-01-02"], capture_output=True, text=True,
+                                            env={**os.environ, "CLAUDE_CONFIG_DIR": home})
+            self.assertIn("1 calls", run("abc").stdout)
+            self.assertIn("2 sessions start with ab", run("ab").stderr)
+
+    def test_hours_are_listed_in_the_order_they_happened(self):
+        calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 1)) for at in ("2026-10-25T00:30:00", "2026-10-25T01:30:00")]
+        hours = [row["hour"] for row in t.analyse(calls, ZoneInfo("Europe/Berlin"))["hours"]]
+        self.assertEqual(hours, ["2026-10-25T02+0200", "2026-10-25T02+0100"])
 
 
 if __name__ == "__main__":

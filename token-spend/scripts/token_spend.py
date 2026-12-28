@@ -8,28 +8,65 @@
 Reads only the token counts in the session's own records (~/.claude/projects/<project>/<session>.jsonl and the helpers'
 files beside it). List price is a yardstick, not a bill: a subscription is not charged by it.
 """
-import argparse, collections, glob, json, os, subprocess, sys
+import argparse, collections, glob, json, os, re, subprocess, sys
 from datetime import datetime, timedelta, timezone
 from multiprocessing import Pool
 from zoneinfo import ZoneInfo
 
 # Dollars per million tokens: new input, written to the cache for 5 minutes, for an hour, read from it, output.
-# From https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25. Check them before you quote a number.
+# From https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25 (the earlier models on 2026-12-28).
+# Check them before you quote a number. A model with no row here goes in a price file (`prices_from`).
 PRICES = {
-    "fable-5-2": (8, 10, 16, 0.2, 40),
+    "fable-5-2": (8, 10, 16, 0.2, 40), "fable-5-1": (10, 12.5, 20, 0.25, 50),
+    "fable-5": (10, 12.5, 20, 1, 50), "mythos-5": (10, 12.5, 20, 1, 50),
     "opus-5-6": (4, 5, 8, 0.2, 20), "opus-5-5": (4, 5, 8, 0.2, 20),
-    "sonnet-5-6": (2, 2.5, 4, 0.1, 10), "sonnet-5-5": (2, 2.5, 4, 0.1, 10),
+    "opus-5": (5, 6.25, 10, 0.5, 25), "opus-4-8": (5, 6.25, 10, 0.5, 25),
+    "sonnet-5-6": (2, 2.5, 4, 0.1, 10), "sonnet-5-5": (2, 2.5, 4, 0.1, 10), "sonnet-5": (2, 2.5, 4, 0.2, 10),
     "haiku-5-5": (0.1, 0.125, 0.2, 0.01, 0.5), "haiku-4-5": (1, 1.25, 2, 0.1, 5),
 }
+BUILT_IN = tuple(PRICES)
 LONG = {"haiku-5-5": (100_000, 5)}  # a prompt over so many tokens costs so many times as much
 PARTS = ("reload", "reread", "fresh", "answers")
 WORDS = {"reload": "loading an expired memory again", "reread": "rereading memory at each step",
          "fresh": "reading something new", "answers": "writing"}
 
 
+def price_name(model):
+    """The longest name in PRICES that the model's name holds and that no further version number follows:
+    opus-5 prices claude-opus-5 and not claude-opus-5-7, haiku-4-5 prices claude-haiku-4-5-20251001."""
+    fits = [n for n in PRICES if re.search(re.escape(n) + r"(?!-\d{1,2}(?!\d))", model)]
+    return max(fits, key=len, default=None)
+
+
+def prices_from(path):
+    """Prices for models this script does not know, from a JSON object of {name: a name in PRICES} or
+    {name: [new input, 5 minute write, 1 hour write, cache read, output]}. Exits on a file it cannot use."""
+    try:
+        given = json.load(open(path))
+    except (OSError, ValueError) as error:
+        sys.exit(f"price file {path}: {error}")
+    if not isinstance(given, dict):
+        sys.exit(f"price file {path}: needs a JSON object of model names")
+    number = lambda p: isinstance(p, (int, float)) and not isinstance(p, bool) and p >= 0
+    for name, price in given.items():
+        if name in BUILT_IN:
+            sys.exit(f"price file {path}: {name} has a published price here already")
+        if not (isinstance(price, str) and price in BUILT_IN or isinstance(price, list) and len(price) == 5 and all(map(number, price))):
+            sys.exit(f"price file {path}: {name} needs one of {', '.join(BUILT_IN)} or five numbers, not {price!r}")
+    return given
+
+
+def install(given):
+    """Adds what prices_from read. Each worker runs it too: where workers start afresh (macOS) they do not share it."""
+    for name, price in given.items():
+        PRICES[name] = PRICES[price] if isinstance(price, str) else tuple(price)
+        if isinstance(price, str) and price in LONG:
+            LONG[name] = LONG[price]
+
+
 def cost(model, use):
     """(tokens, dollars) of one call as five numbers each, or None for a model without a price here."""
-    name = next((n for n in PRICES if n in model), None)
+    name = price_name(model)
     if not name:
         return None
     made = use.get("cache_creation") or {}
@@ -107,7 +144,8 @@ def analyse(calls, zone, earlier=(), main=None):
             start += 1
         if total > peak[0]:
             peak = (total, local)
-    table = lambda rows, key: [{key: k, **row, "helpers": len(seen[k])} for k, row in sorted(rows.items())]
+    # In the order first seen, which is time order: sorting the labels would put an hour that comes twice backward east of UTC.
+    table = lambda rows, key: [{key: k, **row, "helpers": len(seen[k])} for k, row in rows.items()]
     return {"hours": table(hours, "hour"), "days": table(days, "day"), "models": dict(models),
             "helpers": {k: dict(v) for k, v in helpers.items()}, "peak": peak}
 
@@ -123,6 +161,10 @@ def session_folder(given):
     else:
         home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
         found = glob.glob(os.path.join(glob.escape(home), "projects", "*", glob.escape(path) + ".jsonl"))
+        if not found:  # the start of an id is enough when one session has it
+            found = glob.glob(os.path.join(glob.escape(home), "projects", "*", glob.escape(path) + "*.jsonl"))
+            if len({os.path.basename(f) for f in found}) > 1:
+                sys.exit(f"{len({os.path.basename(f) for f in found})} sessions start with {path}: give more of the id")
     return found[0][:-len(".jsonl")] if found else sys.exit(f"no records of session {path}")
 
 
@@ -149,6 +191,11 @@ def main():
     ask.add_argument("--out", help="a folder for hours.json, days.json, summary.json (no helper names in them)")
     said = ask.parse_args()
     zone = ZoneInfo(said.zone)
+    price_file = os.path.expanduser(os.environ.get("TOKEN_SPEND_PRICES") or "~/.config/token-spend/prices.json")
+    if not os.environ.get("TOKEN_SPEND_PRICES") and not os.path.exists(price_file):
+        price_file = None
+    local = prices_from(price_file) if price_file else {}
+    install(local)
     def utc(text):
         then = datetime.fromisoformat(text)  # its own offset holds where it has one
         return (then if then.tzinfo else then.replace(tzinfo=zone)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
@@ -162,7 +209,7 @@ def main():
     files = sorted((f for f in files if os.path.exists(f) and os.path.getmtime(f) >= begun),
                    key=lambda f: (f != folder + ".jsonl", -os.path.getsize(f)))
     ids, calls, unpriced, earlier = set(), [], collections.Counter(), set()
-    with Pool(min(4, os.cpu_count() or 1)) as pool:
+    with Pool(min(4, os.cpu_count() or 1), initializer=install, initargs=(local,)) as pool:
         for part, missing, before in pool.imap(calls_of, [(f, since, until) for f in files]):
             unpriced += missing
             earlier.add(before)
@@ -182,6 +229,9 @@ def main():
         spent = sum(row[name] for row in found["days"])
         print(f"  {100 * spent / (total or 1):3.0f}%  ${spent:,.2f}  {WORDS[name]}")
     print("models: " + ", ".join(f"{m.removeprefix('claude-')} ${v:,.2f}" for m, v in sorted(found["models"].items(), key=lambda i: -i[1])))
+    by_file = sorted({price_name(m) for m in found["models"]} & local.keys())
+    if by_file:
+        print(f"priced by {price_file}: " + ", ".join(f"{n} (as {local[n]})" if isinstance(local[n], str) else n for n in by_file))
     peak, ended = found["peak"]
     if ended:
         print(f"dearest 60 minutes: ${peak:,.2f}, until {ended:%Y-%m-%d %H:%M} {said.zone}")
@@ -208,7 +258,7 @@ def main():
     if said.out:
         out = os.path.expanduser(said.out)
         os.makedirs(out, exist_ok=True)
-        summary = {"usd": round(total, 2), "models_without_a_price": sorted(unpriced), "peak_usd": round(peak, 2), "peak_until": ended and ended.isoformat(), "large": len(large),
+        summary = {"usd": round(total, 2), "models_without_a_price": sorted(unpriced), "priced_by_file": {n: local[n] for n in by_file}, "peak_usd": round(peak, 2), "peak_until": ended and ended.isoformat(), "large": len(large),
                    "large_usd": round(sum(row["usd"] for row in large), 2), "conversations": len(found["helpers"])}
         for name, value in (("hours", found["hours"]), ("days", found["days"]), ("summary", [summary])):
             with open(os.path.join(out, name + ".json"), "w") as file:

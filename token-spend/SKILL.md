@@ -22,6 +22,14 @@ A line starting `NOT COUNTED` (and exit 1) means a model has no price in the scr
 add it from the [pricing page](https://platform.claude.com/docs/en/about-claude/pricing), or the total is too low.
 Check the prices there before you quote a number: the script names the day they were read.
 
+A model the pricing page does not list, such as an internal or preview build, goes in a price file on the machine:
+`~/.config/token-spend/prices.json`, or the file that `TOKEN_SPEND_PRICES` names. An entry prices a model as a listed
+one, `{"<model>": "opus-5-5"}`, or gives five prices in dollars per million tokens, `{"<model>": [4, 5, 8, 0.2, 20]}`
+(new input, 5-minute cache write, 1-hour cache write, cache read, output). Keep such names out of anything you publish.
+The script prints which models it priced from the file, because those dollars stand in for a price nobody published.
+
+`--session` takes a folder, a whole id, or the start of an id that only one session has.
+
 **List price is a yardstick, not a bill.** On a subscription the thing that runs out is the usage limit. Say so
 whenever you give someone a dollar figure, and say which sessions it covers: the script counts one.
 
