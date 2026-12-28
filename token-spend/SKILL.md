@@ -13,7 +13,8 @@ the short description it was started with. Fees charged per search (web search) 
 ```sh
 S=~/.claude/skills/token-spend/scripts/token_spend.py
 python3 $S                                   # this session, the last 24 hours
-python3 $S --hours 1                         # the hourly check
+python3 $S --hours 1                         # this session, the last hour
+python3 $S --all --hours 1                   # every session on this machine, one line each: the hourly check
 python3 $S --session <id> --since 2026-01-05 --until 2026-01-06 --zone America/New_York \
   --repo ~/src/app --out /tmp/spend          # one day, dollars for each landed change, tables as JSON
 ```
@@ -49,7 +50,10 @@ not the conversation's first call. That is a rule of thumb: a helper that reads 
 
 ## The hourly check
 
-1. Run it with `--hours 1`.
+1. Run it with `--all --hours 1`. Each line is one session: dollars, the share spent loading expired memories again,
+   helpers, helpers past `--big`, the largest memory, the last call, and the session's id, folder and name. To reach
+   one, run `claude --resume <id>` in that folder, or message it from a session on the same machine. On a schedule:
+   `0 * * * * python3 ~/.claude/skills/token-spend/scripts/token_spend.py --all --hours 1 >> ~/token-spend.log 2>&1`.
 2. Compare with the limits the person set: dollars an hour, helpers in an hour (the day table's count of those that
    made a call, not how many ran at the same moment), the largest memory. If there are none, ask for them once, and
    start low.

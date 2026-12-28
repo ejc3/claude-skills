@@ -85,9 +85,15 @@ def cost(model, use):
 def calls_of(job):
     """The calls in one file in a time. A call is written as several lines with one id: the last one counts."""
     file, since, until = job
-    calls, unpriced, earlier = {}, collections.Counter(), False
+    calls, unpriced, earlier, about = {}, collections.Counter(), False, {}
     with open(file, "rb") as lines:
         for line in lines:
+            if b'"customTitle"' in line:  # the name the session was given, the last one counts
+                try:
+                    about["title"] = json.loads(line).get("customTitle") or about.get("title")
+                except ValueError:
+                    pass
+                continue
             if b'"usage"' not in line or b'"assistant"' not in line:
                 continue
             try:
@@ -103,13 +109,14 @@ def calls_of(job):
                 continue
             if at[:19] >= until:
                 continue
+            about["cwd"] = entry.get("cwd") or about.get("cwd")
             priced = cost(model, use)
             if priced is None:
                 unpriced[model] += 1
                 continue
             calls[message.get("id") or entry.get("uuid")] = (at[:19], model, *priced)
     who = os.path.basename(file)[:-len(".jsonl")]
-    return [(key, who, *call) for key, call in calls.items()], unpriced, who if earlier else None
+    return [(key, who, *call) for key, call in calls.items()], unpriced, who if earlier else None, about
 
 
 def analyse(calls, zone, earlier=(), main=None):
@@ -178,9 +185,58 @@ def names_of(folder):
     return names
 
 
+def session_calls(folder, since, until, pool):
+    """The calls of a session and its helpers in a time, each counted once, the models without a price,
+    the conversations that were at work before the time, and the chat's name and folder."""
+    files = [folder + ".jsonl"] + [os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs if f.endswith(".jsonl")]
+    begun = datetime.fromisoformat(since + "+00:00").timestamp()
+    # The main chat first, and results taken in this order: a call a helper's records repeat is counted as the chat's.
+    files = sorted((f for f in files if os.path.exists(f) and os.path.getmtime(f) >= begun),
+                   key=lambda f: (f != folder + ".jsonl", -os.path.getsize(f)))
+    ids, calls, unpriced, earlier, about = set(), [], collections.Counter(), set(), {}
+    for part, missing, before, said in pool.imap(calls_of, [(f, since, until) for f in files]):
+        about = about or said  # the main chat's, which comes first
+        unpriced += missing
+        earlier.add(before)
+        for key, who, at, *rest in part:
+            if key not in ids:
+                ids.add(key)
+                calls.append((at, who, *rest))
+    calls.sort(key=lambda call: call[0])
+    return calls, unpriced, earlier, about
+
+
+def every_session(since, until, zone, pool, big):
+    """One row for each session on this machine with calls in the time, dearest first: the hourly check."""
+    home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+    begun = datetime.fromisoformat(since + "+00:00").timestamp()
+    rows, unpriced = [], collections.Counter()
+    for file in glob.glob(os.path.join(glob.escape(home), "projects", "*", "*.jsonl")):
+        folder = file[:-len(".jsonl")]
+        recent = os.path.getmtime(file) >= begun or any(
+            os.path.getmtime(os.path.join(d, f)) >= begun for d, _, fs in os.walk(folder) for f in fs if f.endswith(".jsonl"))
+        if not recent:
+            continue
+        calls, missing, earlier, about = session_calls(folder, since, until, pool)
+        unpriced += missing
+        if not calls:
+            continue
+        name = os.path.basename(folder)
+        found = analyse(calls, zone, earlier, name)
+        days = found["days"]
+        helpers = {k: v for k, v in found["helpers"].items() if k != name}
+        rows.append({"session": name, "cwd": about.get("cwd") or os.path.basename(os.path.dirname(folder)),
+                     "title": about.get("title") or "", "last": calls[-1][0],
+                     "usd": sum(r["usd"] for r in days), "reload": sum(r["reload"] for r in days), "calls": len(calls),
+                     "helpers": len(helpers), "large": sum(v["memory"] > big for v in helpers.values()),
+                     "memory": max(v["memory"] for v in found["helpers"].values())})
+    return sorted(rows, key=lambda r: -r["usd"]), unpriced
+
+
 def main():
     ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ask.add_argument("--session", help="id or folder; the session this runs in when left out")
+    ask.add_argument("--all", action="store_true", help="every session on this machine, one line each (the hourly check)")
     ask.add_argument("--hours", type=float, help="the last so many hours (24)")
     ask.add_argument("--since", help="a date or time in --zone, in place of --hours")
     ask.add_argument("--until", help="a date or time in --zone")
@@ -202,25 +258,25 @@ def main():
     until = utc(said.until) if said.until else "9999"
     end = datetime.fromisoformat(until + "+00:00") if said.until else datetime.now(timezone.utc)
     since = utc(said.since) if said.since else (end - timedelta(hours=said.hours or 24)).strftime("%Y-%m-%dT%H:%M:%S")
-    folder = session_folder(said.session)
-    files = [folder + ".jsonl"] + [os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs if f.endswith(".jsonl")]
-    begun = datetime.fromisoformat(since + "+00:00").timestamp()
-    # The main chat first, and results taken in this order: a call a helper's records repeat is counted as the chat's.
-    files = sorted((f for f in files if os.path.exists(f) and os.path.getmtime(f) >= begun),
-                   key=lambda f: (f != folder + ".jsonl", -os.path.getsize(f)))
-    ids, calls, unpriced, earlier = set(), [], collections.Counter(), set()
+    words = lambda unpriced: "NOT COUNTED, no price here: " + ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items()) if unpriced else ""
     with Pool(min(4, os.cpu_count() or 1), initializer=install, initargs=(local,)) as pool:
-        for part, missing, before in pool.imap(calls_of, [(f, since, until) for f in files]):
-            unpriced += missing
-            earlier.add(before)
-            for key, who, at, *rest in part:
-                if key not in ids:
-                    ids.add(key)
-                    calls.append((at, who, *rest))
-    missed = "NOT COUNTED, no price here: " + ", ".join(f"{m} ({n} lines)" for m, n in unpriced.items()) if unpriced else ""
+        if said.all:
+            rows, unpriced = every_session(since, until, zone, pool, said.big)
+            total, reload = sum(r["usd"] for r in rows), sum(r["reload"] for r in rows)
+            print(f"${total:,.2f} at list price in {len(rows)} sessions, {100 * reload / (total or 1):.0f}% of it loading expired memories again")
+            print("  dollars  reload  helpers  large  memory  last call  session, its folder and name (claude --resume <id> in that folder)")
+            for r in rows:
+                last = datetime.fromisoformat(r["last"]).replace(tzinfo=timezone.utc).astimezone(zone)
+                print(f"  {r['usd']:7,.2f}  {100 * r['reload'] / (r['usd'] or 1):5.0f}%  {r['helpers']:7}  {r['large']:5}  {r['memory'] / 1000:5.0f}k"
+                      f"  {last:%m-%d %H:%M}  {r['session']}  {r['cwd']}  {r['title']}")
+            if unpriced:
+                print("\n" + words(unpriced))
+            return 1 if unpriced else 0
+        folder = session_folder(said.session)
+        calls, unpriced, earlier, _ = session_calls(folder, since, until, pool)
+    missed = words(unpriced)
     if not calls:
         sys.exit(missed or "no calls in that time")
-    calls.sort(key=lambda call: call[0])
     main_name = os.path.basename(folder)
     found = analyse(calls, zone, earlier, main_name)
     total = sum(row["usd"] for row in found["days"])

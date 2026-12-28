@@ -194,6 +194,29 @@ class Spend(unittest.TestCase):
             self.assertIn("1 calls", run("abc").stdout)
             self.assertIn("2 sessions start with ab", run("ab").stderr)
 
+    def test_every_session_is_one_line_dearest_first_with_its_folder_and_name(self):
+        with tempfile.TemporaryDirectory() as home:
+            project = os.path.join(home, "projects", "p")
+            os.makedirs(os.path.join(project, "cheap", "subagents"))
+            with open(os.path.join(project, "dear.jsonl"), "w") as file:
+                entry = json.loads(line("2026-01-02T10:00:00Z", "d1", new=1_000_000))
+                file.write(json.dumps({**entry, "cwd": "/src/app"}) + "\n" + json.dumps({"type": "custom-title", "customTitle": "fix the build"}) + "\n")
+            with open(os.path.join(project, "cheap.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:00:00Z", "c1", new=1000) + "\n")
+            with open(os.path.join(project, "cheap", "subagents", "agent-x.jsonl"), "w") as file:
+                file.write(line("2026-01-02T10:05:00Z", "c2", new=1000) + "\n")
+            with open(os.path.join(project, "stale.jsonl"), "w") as file:
+                file.write(line("2025-12-01T10:00:00Z", "o1", new=1000) + "\n")
+            ran = subprocess.run([sys.executable, SCRIPT, "--all", "--since", "2026-01-02"], capture_output=True, text=True,
+                                 env={**os.environ, "CLAUDE_CONFIG_DIR": home})
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            rows = [l for l in ran.stdout.splitlines() if l.strip().startswith(("4.00", "0.01"))]
+            self.assertEqual(len(rows), 2, ran.stdout)
+            self.assertIn("dear  /src/app  fix the build", rows[0])
+            self.assertIn("cheap", rows[1])
+            self.assertIn("1", rows[1].split()[2])  # its helper
+            self.assertNotIn("stale", ran.stdout)
+
     def test_hours_are_listed_in_the_order_they_happened(self):
         calls = [(at, "a", "claude-opus-5-6", (0, 0, 0, 0, 0), (0, 0, 0, 0, 1)) for at in ("2026-10-25T00:30:00", "2026-10-25T01:30:00")]
         hours = [row["hour"] for row in t.analyse(calls, ZoneInfo("Europe/Berlin"))["hours"]]
