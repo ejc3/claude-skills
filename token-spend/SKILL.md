@@ -69,7 +69,7 @@ there and run the same commands over ssh.
    | Finding | When | What to tell the session |
    |---|---|---|
    | `reload` | 15% or more of its cost went to loading expired memories again; `in helpers` is the part helpers caused, the rest is the main chat's | give a helper work that ends within 5 minutes of its last step, or keep the long wait in the parent; start a fresh helper for a small question; a longer cache for sessions started later |
-   | `large` | a helper passed `--big` tokens | at 300,000 a helper commits, writes down what is done, what is proven, what is next and which traps it met, and stops; a fresh one goes on from that note |
+   | `large` | a helper passed `--big` tokens | give a helper work counted in things it can see (diffs, files, steps), because it cannot see its own size; the parent runs `--session <id>` while helpers work, and asks one near 300,000 to commit, write down what is done, what is proven, what is next and which traps it met, and stop; a fresh one goes on from that note |
    | `opus` | half or more of the helpers' cost ran on Opus or above | start helpers that search, read, extract, run tests or summarize on Sonnet |
    | `cron` | the runs of scheduled prompts (`CronCreate`, `/loop`, wake-ups) are 15% or more of its cost | replace the prompt with a script that checks without a model, started as a background command, that exits when something changed; or run it less often, or in a session of its own with a small context |
 
@@ -105,7 +105,8 @@ In the order that paid off when a session ran at hundreds of dollars an hour for
   price against 1.25 times), and is far cheaper than loading a large memory again.
 - **A limit on memory.** In that session 8 % of the helpers grew past 500,000 tokens and made up 64 % of what helpers
   cost, half of them within three hours. A check like this one finds such a helper late, so put it in the brief: search for the
-  function and print about 40 lines, send long output to a file, hand over at 300,000.
+  function and print about 40 lines, send long output to a file, stop after a set number of files or changes. A limit
+  in tokens does not work there: a helper cannot see its own size.
 - **Fewer at once.** Helpers that wait for the same machines let each other's memories expire.
 - **A model named for every helper.** With none named by the call, its agent type or a setting, it runs on the
   session's own, often the dearest. When the `on opus` share is high, start the helpers that search, read files,
