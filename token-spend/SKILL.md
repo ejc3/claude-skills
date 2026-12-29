@@ -53,30 +53,37 @@ minutes, or an hour for a 1-hour cache). A helper that reads one huge file after
 
 ## The recurring check
 
-It runs once a day while the other sessions are idle, and at most once an hour while they work. Run it in a Claude Code
-session that does nothing else.
+It runs as a job of the Claude Code session where the person asks for it: you read each result, judge it, message the
+sessions that waste, and wait in a background command. It runs once a day while the other sessions are idle, and at
+most once an hour while they work. Each check rereads this session's context, so a session with a small one is the
+cheapest place for it. The script sees only the machine it runs on; for another one that ssh reaches, copy the script
+there and run the same commands over ssh.
 
 1. Run `--all --hours 24 --told ~/.config/token-spend/told.json`. After a watch, use the `--since` it printed in place
-   of `--hours 24`. Each line is one session: dollars, the share spent loading expired memories again, helpers, the
+   of `--hours 24`. Each line is one session: dollars, the share spent loading expired memories again and
+   the part of it in helpers, helpers, the
    share of the helpers' cost on Opus or above, helpers past `--big`, the largest memory, the last call, and the
    session's id, folder and name. `new findings` names what to act on:
 
    | Finding | When | What to tell the session |
    |---|---|---|
-   | `reload` | 15% or more of its cost went to loading expired memories again | give a helper work that ends within 5 minutes of its last step, or keep the long wait in the parent; start a fresh helper for a small question; a longer cache for sessions started later |
+   | `reload` | 15% or more of its cost went to loading expired memories again; `in helpers` is the part helpers caused, the rest is the main chat's | give a helper work that ends within 5 minutes of its last step, or keep the long wait in the parent; start a fresh helper for a small question; a longer cache for sessions started later |
    | `large` | a helper passed `--big` tokens | at 300,000 a helper commits, writes down what is done, what is proven, what is next and which traps it met, and stops; a fresh one goes on from that note |
    | `opus` | half or more of the helpers' cost ran on Opus or above | start helpers that search, read, extract, run tests or summarize on Sonnet |
 
-2. Send each session with new findings one message with its shares and those fixes, and only those sessions: from a
-   session on the same machine, or with `claude --resume <id>` in its folder. If you can't reach one, give the person
-   its id and folder.
-3. After a message arrived, run `--told ~/.config/token-spend/told.json --sent <id>:<finding>,<finding>`. A finding
+2. Judge each one. A finding is a lead, not a verdict: run `--session <id>` with the same `--hours` or `--since`, see
+   what the dearest helpers did and on which model, and drop it if no change would have saved the cost. Reviews that
+   needed Opus are not waste, and neither is one reload after the person was away. Skip your own session's line.
+3. Send each session whose waste you confirmed one message that names what you saw and the fixes that apply, and no
+   other session: from a session on the same machine, or with `claude --resume <id>` in its folder. If you can't reach
+   one, give the person its id and folder.
+4. After a message arrived, run `--told ~/.config/token-spend/told.json --sent <id>:<finding>,<finding>`. A finding
    told in the last 3 hours is left out, and one told before that comes back only if the session's calls since then
    still show it.
-4. Leave alone a session listed as idle with an expired cache: reading a message would load its whole memory again.
-5. Tell the person one line: the reload share, which sessions were told what, and which are idle. If they set limits
-   (dollars, or helpers that made a call in the window), say which were passed.
-6. Start the `--watch --since <time>` line that step 1 printed as a background command and end the turn. It waits an
+5. Leave alone a session listed as idle with an expired cache: reading a message would load its whole memory again.
+6. Tell the person one line: the reload share, which sessions were told what, what you dropped, and
+   which are idle. If they set limits (dollars, or helpers that made a call in the window), say which were passed.
+7. Start the `--watch --since <time>` line that step 1 printed as a background command and end the turn. It waits an
    hour, then looks every 30 minutes, and returns when another session has made a model call or a day has passed.
    Go back to step 1 with the `--since` it printed.
 

@@ -203,6 +203,7 @@ def analyse(calls, zone, earlier=(), main=None):
 
     hours, days, helpers = (collections.defaultdict(box) for _ in range(3))
     models, seen = box(), collections.defaultdict(set)
+    ran_on = collections.defaultdict(box)  # dollars by conversation and model
     known, window, start, total, peak = set(earlier), [], 0, 0.0, (0.0, None)
     last, lasts = (
         {},
@@ -238,6 +239,7 @@ def analyse(calls, zone, earlier=(), main=None):
         seen[hour].update({who} - {main})
         seen[day].update({who} - {main})
         models[model] += spent
+        ran_on[who][model] += spent
         window.append((then, spent))
         total += spent
         while window[start][0] <= then - timedelta(hours=1):
@@ -254,7 +256,10 @@ def analyse(calls, zone, earlier=(), main=None):
         "hours": table(hours, "hour"),
         "days": table(days, "day"),
         "models": dict(models),
-        "helpers": {k: dict(v) for k, v in helpers.items()},
+        "helpers": {
+            k: {**v, "model": max(ran_on[k], key=ran_on[k].get)}
+            for k, v in helpers.items()
+        },
         "peak": peak,
         "expires": {
             who: at + timedelta(seconds=lasts[who]) for who, at in last.items()
@@ -466,6 +471,7 @@ def row_of(calls, name, zone, earlier, big):
         "last": calls[-1][0],
         "usd": sum(r["usd"] for r in days),
         "reload": sum(r["reload"] for r in days),
+        "helper_reload": sum(v["reload"] for v in helpers.values()),
         "helpers": len(helpers),
         "dear": sum(u for u, dear in helper_usd if dear) / spent if spent else None,
         "large": sum(v["memory"] > big for v in helpers.values()),
@@ -514,7 +520,7 @@ def print_sessions(rows, zone):
         f"${total:,.2f} at list price in {len(rows)} sessions, {100 * reload / (total or 1):.0f}% of it loading expired memories again"
     )
     print(
-        "  dollars  reload  helpers  on opus  large  memory  last call  new findings  session, its folder and name"
+        "  dollars  reload  in helpers  helpers  on opus  large  memory  last call  new findings  session, its folder and name"
     )
     for r in rows:
         last = (
@@ -524,7 +530,7 @@ def print_sessions(rows, zone):
         )
         dear = f"{100 * r['dear']:6.0f}%" if r["dear"] is not None else "      -"
         print(
-            f"  {r['usd']:7,.2f}  {100 * r['reload'] / (r['usd'] or 1):5.0f}%  {r['helpers']:7}  {dear}  {r['large']:5}  {r['memory'] / 1000:5.0f}k"
+            f"  {r['usd']:7,.2f}  {100 * r['reload'] / (r['usd'] or 1):5.0f}%  {100 * r['helper_reload'] / (r['usd'] or 1):9.0f}%  {r['helpers']:7}  {dear}  {r['large']:5}  {r['memory'] / 1000:5.0f}k"
             f"  {last:%m-%d %H:%M}  {','.join(r['new']) or '-':12}  {r['session']}  {r['cwd']}  {r['title']}"
         )
     for kind, words in (
@@ -818,14 +824,14 @@ def main():
         )
     names = names_of(folder)
     print(
-        "\ndearest conversations (and any with a large memory): dollars, largest memory, memories loaded again"
+        "\ndearest conversations (and any with a large memory): dollars, largest memory, memories loaded again, model most of it ran on"
     )
     dearest = sorted(found["helpers"].items(), key=lambda i: -i[1]["usd"])
     for who, row in dearest[:12] + [
         i for i in dearest[12:] if i[1]["memory"] > said.big
     ]:  # every large one is named
         print(
-            f"  ${row['usd']:9,.2f}  {row['memory'] / 1000:5.0f}k  {row['reloads']:4.0f}  {'the main chat' if who == main_name else names.get(who) or who}"
+            f"  ${row['usd']:9,.2f}  {row['memory'] / 1000:5.0f}k  {row['reloads']:4.0f}  {price_name(row['model']) or row['model']:10}  {'the main chat' if who == main_name else names.get(who) or who}"
         )
     if missed:
         print("\n" + missed)

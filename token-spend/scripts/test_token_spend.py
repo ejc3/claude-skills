@@ -222,6 +222,17 @@ class Spend(unittest.TestCase):
         self.assertIn("agent-a1", ran.stdout)
         self.assertIn("1 of 13", ran.stdout)
 
+    def test_each_conversation_says_the_model_most_of_its_cost_ran_on(self):
+        ran, _ = self.run_on(
+            [line("2026-01-02T10:00:00Z", "m1", new=1000)],
+            [
+                line("2026-01-02T10:01:00Z", "h1", new=1000),
+                line("2026-01-02T10:02:00Z", "h2", "claude-sonnet-5-6", new=90_000),
+            ],
+        )
+        [helper] = [text for text in ran.stdout.splitlines() if "agent-a1" in text]
+        self.assertIn("  sonnet-5-6  ", helper)
+
     def test_a_call_a_helper_repeats_is_the_main_chats(self):
         same = line("2026-01-02T10:00:00Z", "m1", new=1000)
         # The chat's file takes longer to read than the helper's, which must not decide whose call it was.
@@ -503,7 +514,7 @@ class Spend(unittest.TestCase):
             self.assertEqual(len(rows), 2, ran.stdout)
             self.assertIn("dear  /src/app  fix the build", rows[0])
             self.assertIn("cheap", rows[1])
-            self.assertIn("1", rows[1].split()[2])  # its helper
+            self.assertIn("1", rows[1].split()[3])  # its helper
             self.assertNotIn("stale", ran.stdout)
 
     def test_every_session_says_how_much_of_its_helpers_ran_on_opus_or_above(self):
@@ -547,7 +558,7 @@ class Spend(unittest.TestCase):
                 for text in ran.stdout.splitlines()
                 if text.strip().startswith("8.00")
             ]
-            self.assertEqual(row.split()[3], "75%", ran.stdout)
+            self.assertEqual(row.split()[4], "75%", ran.stdout)
 
     def test_a_price_file_replaces_a_published_price_and_says_so(self):
         with tempfile.TemporaryDirectory() as home:
@@ -759,6 +770,16 @@ class Spend(unittest.TestCase):
             chat = line("2026-01-02T10:20:30Z", "m2", hour=1000)
             row, out = self.check(home, until="2026-01-02T10:40", chat=chat)
             self.assertIn("reload,opus", row, out)
+
+    def test_a_reload_says_whether_helpers_or_the_chat_paid_for_it(self):
+        with tempfile.TemporaryDirectory() as home:
+            row, out = self.check(home)  # its helper reloads
+            self.assertEqual(row.split()[1:3], ["17%", "17%"], out)
+        with tempfile.TemporaryDirectory() as home:
+            chat = line("2026-01-02T10:20:30Z", "m2", five=410_000)
+            row, out = self.check(home, chat=chat)
+            self.assertEqual(row.split()[1:3], ["38%", "13%"], out)
+            self.assertIn("reload", row)  # the chat's own is still a finding
 
     def test_a_session_that_spent_little_has_no_findings(self):
         with tempfile.TemporaryDirectory() as home:
