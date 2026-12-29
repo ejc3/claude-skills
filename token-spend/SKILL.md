@@ -60,8 +60,8 @@ most once an hour while they work. Each check rereads this session's context, so
 cheapest place for it. The script sees only the machine it runs on; for another one that ssh reaches, copy the script
 there and run the same commands over ssh.
 
-1. Run `--all --hours 24 --told ~/.config/token-spend/told.json`. After a watch, use the `--since` it printed in place
-   of `--hours 24`. Each line is one session: dollars, the share spent loading expired memories again and
+1. Run `--all --hours 24 --told ~/.config/token-spend/told-$(hostname -s).json`, so that a tool that syncs your home folder
+   does not mix two machines' files. After a watch, use the `--since` it printed in place of `--hours 24`. Each line is one session: dollars, the share spent loading expired memories again and
    the part of it in helpers, helpers, the
    share of the helpers' cost on Opus or above, helpers past `--big`, the largest memory, the last call, and the
    session's id, folder and name. `new findings` names what to act on:
@@ -81,7 +81,7 @@ there and run the same commands over ssh.
 3. Send each session whose waste you confirmed one message that names what you saw and the fixes that apply, and no
    other session: from a session on the same machine, or with `claude --resume <id>` in its folder. If you can't reach
    one, give the person its id and folder.
-4. After a message arrived, run `--told ~/.config/token-spend/told.json --sent <id>:<finding>,<finding>`. A finding
+4. After a message arrived, run `--told ~/.config/token-spend/told-$(hostname -s).json --sent <id>:<finding>,<finding>`. A finding
    told in the last 3 hours is left out, and one told before that comes back only if the session's calls since then
    still show it.
 5. Leave alone a session listed as idle with an expired cache: reading a message would load its whole memory again.
