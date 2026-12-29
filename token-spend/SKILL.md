@@ -7,8 +7,9 @@ description: Find out what a Claude Code session and its helpers (subagents) cos
 
 `scripts/token_spend.py` reads the token counts Claude Code keeps on this machine
 (`~/.claude/projects/<project>/<session>.jsonl` and the helpers' files in the folder beside it), prices every call at
-list price, and says where the money went. It sends nothing anywhere and prints no message text; a helper is named by
-the short description it was started with. Fees charged per search (web search) are not counted.
+list price, and says where the money went. It sends nothing anywhere. It prints no message text apart from the first 60
+characters of prompts that a schedule or a program sent, and with `--runs` the start of a scheduled run's answer; a
+helper is named by the short description it was started with. Fees charged per search (web search) are not counted.
 
 ```sh
 S=~/.claude/skills/token-spend/scripts/token_spend.py
@@ -70,10 +71,13 @@ there and run the same commands over ssh.
    | `reload` | 15% or more of its cost went to loading expired memories again; `in helpers` is the part helpers caused, the rest is the main chat's | give a helper work that ends within 5 minutes of its last step, or keep the long wait in the parent; start a fresh helper for a small question; a longer cache for sessions started later |
    | `large` | a helper passed `--big` tokens | at 300,000 a helper commits, writes down what is done, what is proven, what is next and which traps it met, and stops; a fresh one goes on from that note |
    | `opus` | half or more of the helpers' cost ran on Opus or above | start helpers that search, read, extract, run tests or summarize on Sonnet |
+   | `cron` | the runs of scheduled prompts (`CronCreate`, `/loop`, wake-ups) are 15% or more of its cost | replace the prompt with a script that checks without a model, started as a background command, that exits when something changed; or run it less often, or in a session of its own with a small context |
 
 2. Judge each one. A finding is a lead, not a verdict: run `--session <id>` with the same `--hours` or `--since`, see
    what the dearest helpers did and on which model, and drop it if no change would have saved the cost. Reviews that
-   needed Opus are not waste, and neither is one reload after the person was away. Skip your own session's line.
+   needed Opus are not waste, and neither is one reload after the person was away. For scheduled work, read what the
+   last runs answered (`--session <id> --runs 20`): runs that keep saying that nothing changed are waste. Skip your own
+   session's line.
 3. Send each session whose waste you confirmed one message that names what you saw and the fixes that apply, and no
    other session: from a session on the same machine, or with `claude --resume <id>` in its folder. If you can't reach
    one, give the person its id and folder.
@@ -86,6 +90,10 @@ there and run the same commands over ssh.
 7. Start the `--watch --since <time>` line that step 1 printed as a background command and end the turn. It waits an
    hour, then looks every 30 minutes, and returns when another session has made a model call or a day has passed.
    Go back to step 1 with the `--since` it printed.
+
+Under the table, `scheduled prompts` lists each prompt with its runs and share, and `started by a program with one
+prompt` lists sessions that `claude -p` or the Agent SDK started 3 times or more. Those have no session to message: tell
+the person what starts them (`crontab -l`, `systemctl --user list-timers`, `launchctl list`) and what you would change.
 
 Your own conversation counts too: join calls, and don't answer a notice that changes nothing.
 

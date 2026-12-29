@@ -43,6 +43,18 @@ def line(at, id, model="claude-opus-5-6", new=0, five=0, hour=0, read=0, out=0):
     )
 
 
+def prompt(at, text, origin="human", entrypoint="cli"):
+    return json.dumps(
+        {
+            "type": "user",
+            "timestamp": at,
+            "turnOrigin": origin,
+            "entrypoint": entrypoint,
+            "message": {"role": "user", "content": text},
+        }
+    )
+
+
 class Spend(unittest.TestCase):
     def run_on(self, main, helper, *more, more_files=None):
         with tempfile.TemporaryDirectory() as home:
@@ -780,6 +792,171 @@ class Spend(unittest.TestCase):
             row, out = self.check(home, chat=chat)
             self.assertEqual(row.split()[1:3], ["38%", "13%"], out)
             self.assertIn("reload", row)  # the chat's own is still a finding
+
+    def all_of(self, sessions, *more):
+        """What --all prints for sessions given as {id: lines}."""
+        with tempfile.TemporaryDirectory() as home:
+            project = os.path.join(home, "projects", "p")
+            os.makedirs(project)
+            for name, lines in sessions.items():
+                with open(os.path.join(project, name + ".jsonl"), "w") as file:
+                    file.write("\n".join(lines) + "\n")
+            window = ["--since", "2026-01-02", "--until", "2026-01-02T12:30"]
+            return subprocess.run(
+                [sys.executable, SCRIPT, "--all", *window, *more],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": home},
+            ).stdout
+
+    def test_a_scheduled_prompt_says_its_runs_and_its_share_of_the_cost(self):
+        out = self.all_of(
+            {
+                "s": [
+                    prompt("2026-01-02T10:00:00Z", "fix the build"),
+                    line("2026-01-02T10:00:05Z", "m1", new=750_000),
+                    prompt("2026-01-02T11:00:00Z", "any\nprogress?", "scheduled"),
+                    line("2026-01-02T11:00:05Z", "m2", new=125_000),
+                    prompt("2026-01-02T12:00:00Z", "any\nprogress?", "scheduled"),
+                    json.dumps(
+                        {
+                            **json.loads(prompt("2026-01-02T12:00:02Z", "Summary")),
+                            "isCompactSummary": True,
+                        }
+                    ),
+                    line("2026-01-02T12:00:05Z", "m3", new=125_000),
+                    prompt("2026-01-02T12:10:00Z", "now land it"),
+                    line("2026-01-02T12:10:05Z", "m4", hour=1000, new=250_000),
+                ]
+            }
+        )
+        [row] = [text for text in out.splitlines() if "any progress?" in text]
+        self.assertEqual(row.split()[:2], ["2", "20%"], out)
+        [row] = [text for text in out.splitlines() if " s  p  " in text]
+        self.assertIn("  cron  ", row, out)
+
+    def test_a_prompt_typed_during_a_scheduled_run_ends_its_share(self):
+        typed = {
+            "type": "attachment",
+            "timestamp": "2026-01-02T12:01:00Z",
+            "attachment": {
+                "type": "queued_command",
+                "prompt": "land it",
+                "origin": {"kind": "human"},
+            },
+        }
+        out = self.all_of(
+            {
+                "s": [
+                    prompt("2026-01-02T12:00:00Z", "progress?", "scheduled"),
+                    line("2026-01-02T12:00:05Z", "m1", new=250_000),
+                    json.dumps(typed),
+                    line("2026-01-02T12:01:05Z", "m2", new=750_000),
+                ]
+            }
+        )
+        [row] = [text for text in out.splitlines() if "progress?" in text]
+        self.assertEqual(row.split()[:2], ["1", "25%"], out)
+
+    def test_the_time_a_program_puts_before_its_prompt_does_not_part_its_sessions(self):
+        out = self.all_of(
+            {
+                f"run{n}": [
+                    prompt(
+                        f"2026-01-02T1{n}:00:00Z",
+                        f"[at: utc: Fri 2026-01-02T1{n}:00:00Z] Triage.",
+                        "x",
+                        "sdk-py",
+                    ),
+                    line(f"2026-01-02T1{n}:00:05Z", f"r{n}", new=250_000),
+                ]
+                for n in range(3)
+            }
+        )
+        [row] = [text for text in out.splitlines() if text.endswith("  Triage.")]
+        self.assertEqual(row.split()[0], "3", out)
+
+    def test_the_last_scheduled_runs_say_what_they_answered(self):
+        def answer(at, *parts):
+            said = [{"type": "text", "text": p} for p in parts]
+            tool = [{"type": "tool_use", "name": "Bash", "input": {}}]
+            message = {"role": "assistant", "content": tool + said}
+            return json.dumps(
+                {"type": "assistant", "timestamp": at, "message": message}
+            )
+
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, "s.jsonl"), "w") as file:
+                for text in (
+                    prompt("2026-01-02T10:00:00Z", "progress?", "scheduled"),
+                    answer("2026-01-02T10:00:05Z", "Looking.", "No\nchange."),
+                    prompt("2026-01-02T10:30:00Z", "thanks"),
+                    answer("2026-01-02T10:30:05Z", "Welcome."),
+                    prompt("2026-01-02T11:00:00Z", "progress?", "scheduled"),
+                    answer("2026-01-02T11:00:05Z", "Fixed it."),
+                ):
+                    file.write(text + "\n")
+            ran = subprocess.run(
+                [sys.executable, SCRIPT, "--session", os.path.join(home, "s")]
+                + ["--since", "2026-01-02", "--zone", "UTC", "--runs", "5"],
+                capture_output=True,
+                text=True,
+            )
+        rows = [text.split(None, 3) for text in ran.stdout.splitlines()[1:]]
+        self.assertEqual(
+            rows,
+            [
+                ["01-02", "10:00", "1", "No change."],
+                ["01-02", "11:00", "1", "Fixed it."],
+            ],
+            ran.stderr,
+        )
+
+    def test_a_told_cron_comes_back_only_for_runs_after_it(self):
+        lines = [
+            prompt("2026-01-02T06:00:00Z", "progress?", "scheduled"),
+            line("2026-01-02T06:00:05Z", "m1", new=500_000),
+            prompt("2026-01-02T12:20:00Z", "fix it"),
+            line("2026-01-02T12:20:05Z", "m2", new=500_000, hour=1000),
+        ]
+        again = [
+            prompt("2026-01-02T12:22:00Z", "progress?", "scheduled"),
+            line("2026-01-02T12:22:05Z", "m3", new=500_000, hour=1000),
+        ]
+        with tempfile.TemporaryDirectory() as home:
+            told = os.path.join(home, "told.json")
+            at = datetime(2026, 1, 2, 7, tzinfo=timezone.utc).timestamp()
+            with open(told, "w") as file:
+                json.dump({"s": {"cron": at}}, file)
+            self.assertNotIn("  cron  ", self.all_of({"s": lines}, "--told", told))
+            self.assertIn("  cron  ", self.all_of({"s": lines + again}, "--told", told))
+
+    def test_a_cheap_scheduled_prompt_is_listed_and_not_a_finding(self):
+        out = self.all_of(
+            {
+                "s": [
+                    prompt("2026-01-02T12:00:00Z", "fix the build"),
+                    line("2026-01-02T12:00:05Z", "m1", new=1_000_000),
+                    prompt("2026-01-02T12:10:00Z", "progress?", "scheduled"),
+                    line("2026-01-02T12:10:05Z", "m2", read=100_000),
+                ]
+            }
+        )
+        self.assertIn("progress?", out)
+        self.assertNotIn("  cron  ", out)
+
+    def test_sessions_started_again_and_again_with_one_prompt_are_one_line(self):
+        def run(n, entrypoint="sdk-cli"):
+            return [
+                prompt(f"2026-01-02T1{n}:00:00Z", "Classify these.", "x", entrypoint),
+                line(f"2026-01-02T1{n}:00:05Z", f"r{n}", new=250_000),
+            ]
+
+        out = self.all_of({f"run{n}": run(n) for n in range(3)})
+        [row] = [text for text in out.splitlines() if "Classify these." in text]
+        self.assertEqual(row.split()[:2], ["3", "100%"], out)
+        out = self.all_of({f"run{n}": run(n, "cli") for n in range(3)})
+        self.assertNotIn("Classify these.", out)  # a person started them
 
     def test_a_session_that_spent_little_has_no_findings(self):
         with tempfile.TemporaryDirectory() as home:

@@ -3,12 +3,14 @@
 
     token_spend.py                                the last 24 hours of the session this runs in
     token_spend.py --all --hours 24               every session on this machine with its findings: the check
+    token_spend.py --session ID --runs 20         what the last scheduled runs of a session answered
     token_spend.py --watch                        wait until a session worked, an hour at least and a day at most
     token_spend.py --since 2026-01-05 --zone America/New_York --repo ~/src/app --out /tmp/spend
 
 Reads the token counts in the records under ~/.claude/projects (a session's <session>.jsonl and its helpers' files
-beside it), and the session's folder and name and each helper's description. It prints no conversation text. List
-price is a yardstick, not a bill.
+beside it), and the session's folder and name and each helper's description. The conversation text it prints is the
+first 60 characters of prompts that a schedule or a program sent (--all) and the start of a scheduled run's answer
+(--runs). List price is a yardstick, not a bill.
 """
 
 import argparse
@@ -147,22 +149,92 @@ def cost(model, use):
     return tokens, tuple(times * t * p / 1e6 for t, p in zip(tokens, PRICES[name]))
 
 
+def prompt_in(line):
+    """The prompt of the main chat that a line holds, as (at, its text, whether a schedule sent it, entrypoint), or
+    None. A prompt that a person typed while the chat worked is an attachment."""
+    queued = b'"queued_command"' in line
+    if not queued and (b'"turnOrigin"' not in line or b'"tool_result"' in line):
+        return None
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None  # a line still being written
+    if entry.get("isSidechain"):
+        return None
+    at, by = (entry.get("timestamp") or "")[:19], entry.get("entrypoint") or ""
+    if queued and entry.get("type") == "attachment":
+        origin = (entry.get("attachment") or {}).get("origin") or {}
+        return (at, "", False, by) if origin.get("kind") == "human" else None
+    if entry.get("type") != "user" or entry.get("isCompactSummary"):
+        return None  # after a summary the turn before it goes on
+    said = text_of(entry)
+    return at, said, entry.get("turnOrigin") == "scheduled", by
+
+
+def text_of(entry):
+    """The text of a prompt or an answer, on one line."""
+    said = (entry.get("message") or {}).get("content") or ""
+    if not isinstance(said, str):
+        said = " ".join(p.get("text") or "" for p in said if isinstance(p, dict))
+    return " ".join(said.split())
+
+
+def note(line, about):
+    """Adds what a line says about its session: the name it was given (the last one counts), each prompt of the main
+    chat in "turns" as (at, its start when a schedule sent it, else None), and in "asked" the start of the first
+    prompt when a program started the session."""
+    if b'"customTitle"' in line:
+        try:
+            about["title"] = json.loads(line).get("customTitle") or about.get("title")
+        except ValueError:
+            pass
+    prompt = prompt_in(line)
+    if prompt is None:
+        return
+    at, said, scheduled_one, by = prompt
+    start = re.sub(r"^\[[^\]]*\d[^\]]*\] ?", "", said)[:60]  # without a time before it
+    turns = about.setdefault("turns", [])
+    if not turns and by.startswith("sdk"):
+        about["asked"] = start
+    turns.append((at, start if scheduled_one else None))
+
+
+def print_runs(file, since, until, zone, most):
+    """The last scheduled runs of a session: when, how many tools they called, and the start of their last words."""
+    runs, run = [], None
+    with open(file, "rb") as lines:
+        for line in lines:
+            prompt = prompt_in(line)
+            if prompt:
+                run = [prompt[0], 0, ""] if prompt[2] else None
+                if run and since <= prompt[0] < until:
+                    runs.append(run)
+            elif run and b'"assistant"' in line:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                parts = (entry.get("message") or {}).get("content") or []
+                if entry.get("type") != "assistant" or isinstance(parts, str):
+                    continue
+                run[1] += sum(p.get("type") == "tool_use" for p in parts)
+                said = [p["text"] for p in parts if p.get("type") == "text"]
+                run[2] = " ".join(said[-1].split()) if said else run[2]
+    print(
+        f"the last {min(most, len(runs))} of {len(runs)} scheduled runs: start, tools called, answer"
+    )
+    for at, tools, said in runs[-most:]:
+        at = datetime.fromisoformat(at).replace(tzinfo=timezone.utc).astimezone(zone)
+        print(f"  {at:%m-%d %H:%M}  {tools:3}  {said[:150] or '(none)'}")
+
+
 def calls_of(job):
     """The calls in one file in a time. A call is written as several lines with one id: the last one counts."""
     file, since, until = job
     calls, unpriced, earlier, about = {}, collections.Counter(), False, {}
     with open(file, "rb") as lines:
         for line in lines:
-            if (
-                b'"customTitle"' in line
-            ):  # the name the session was given, the last one counts
-                try:
-                    about["title"] = json.loads(line).get("customTitle") or about.get(
-                        "title"
-                    )
-                except ValueError:
-                    pass
-                continue
+            note(line, about)
             if b'"usage"' not in line or b'"assistant"' not in line:
                 continue
             try:
@@ -376,6 +448,7 @@ FINDINGS = {
     "reload": lambda r: r["reload"] >= 0.15 * r["usd"],
     "large": lambda r: r["large"] > 0,
     "opus": lambda r: (r["dear"] or 0) >= 0.5,
+    "cron": lambda r: sum(c["usd"] for c in r["cron"].values()) >= 0.15 * r["usd"],
 }
 
 
@@ -429,12 +502,12 @@ def sent_of(given):
 
 def still_so(row, finding, told, least):
     """Whether a finding told at `told` holds for the calls the session made after it."""
-    calls, name, zone, earlier, big = row["all"]
+    calls, name, zone, earlier, big, turns = row["all"]
     after = datetime.fromtimestamp(told, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     later = [call for call in calls if call[0] > after]
     known = {*earlier, *(call[1] for call in calls if call[0] <= after)}
     return bool(later) and finding in findings_of(
-        row_of(later, name, zone, known, big), least
+        row_of(later, name, zone, known, big, turns), least
     )
 
 
@@ -455,7 +528,26 @@ def sort_findings(rows, least, told, now, hours=3):
         row["new"], row["idle"] = (fresh, []) if warm else ([], fresh)
 
 
-def row_of(calls, name, zone, earlier, big):
+def scheduled(calls, name, turns):
+    """{prompt: runs, dollars, last run} of the prompts a schedule sent to the main chat, from its calls. A call
+    belongs to the prompt before it. Not counted: a run that made no call, the helpers
+    that a run started, and what the chat did later when a run's background work ended."""
+    found, turns, turn, last = {}, collections.deque(turns), None, None
+    for at, who, _, _, dollars in calls:
+        if who != name:
+            continue
+        while turns and turns[0][0] <= at:
+            turn = turns.popleft()
+        if turn is None or turn[1] is None:
+            continue
+        row = found.setdefault(turn[1], {"runs": 0, "usd": 0.0})
+        row["runs"] += turn is not last
+        row["usd"] += sum(dollars)
+        row["last"] = last = turn
+    return found
+
+
+def row_of(calls, name, zone, earlier, big, turns=()):
     """What the check says of a session, from its calls."""
     found = analyse(calls, zone, earlier, name)
     days = found["days"]
@@ -477,6 +569,7 @@ def row_of(calls, name, zone, earlier, big):
         "large": sum(v["memory"] > big for v in helpers.values()),
         "memory": max(v["memory"] for v in found["helpers"].values()),
         "expires": found["expires"].get(name),
+        "cron": scheduled(calls, name, turns),
     }
 
 
@@ -500,14 +593,15 @@ def every_session(since, until, zone, pool, big):
         models |= {call[2] for call in calls}
         if not calls:
             continue
-        name = os.path.basename(folder)
+        name, turns = os.path.basename(folder), about.get("turns") or []
         rows.append(
             {
                 "session": name,
                 "cwd": about.get("cwd") or os.path.basename(os.path.dirname(folder)),
                 "title": about.get("title") or "",
-                "all": (calls, name, zone, earlier, big),
-                **row_of(calls, name, zone, earlier, big),
+                "asked": about.get("asked"),
+                "all": (calls, name, zone, earlier, big, turns),
+                **row_of(calls, name, zone, earlier, big, turns),
             }
         )
     return sorted(rows, key=lambda r: -r["usd"]), unpriced, models
@@ -541,6 +635,36 @@ def print_sessions(rows, zone):
         if some:
             print(f"{words}: {'; '.join(some)}")
     print("reach a session: claude --resume <id> in its folder")
+    print_schedules(rows, total, zone)
+
+
+def print_schedules(rows, total, zone):
+    """The prompts that schedules sent, and the sessions that a program started 3 times or more with one prompt."""
+    crons = [(r, *c) for r in rows for c in r["cron"].items()]
+    if crons:
+        print(
+            "\nscheduled prompts: runs, share of the session's cost, last run, session, start of the prompt"
+        )
+    for r, prompt, c in sorted(crons, key=lambda c: -c[2]["usd"]):
+        last = datetime.fromisoformat(c["last"][0]).replace(tzinfo=timezone.utc)
+        print(
+            f"  {c['runs']:4}  {100 * c['usd'] / (r['usd'] or 1):4.0f}%  {last.astimezone(zone):%m-%d %H:%M}  {r['session'][:8]}  {prompt}"
+        )
+    asked = collections.defaultdict(list)
+    for r in rows:
+        if r["asked"]:
+            asked[r["asked"]].append(r)
+    again = {prompt: some for prompt, some in asked.items() if len(some) >= 3}
+    if again:
+        print(
+            "\nstarted by a program with one prompt: sessions, share of all cost here, largest memory, start of the prompt"
+        )
+    for prompt, some in sorted(
+        again.items(), key=lambda i: -sum(r["usd"] for r in i[1])
+    ):
+        print(
+            f"  {len(some):4}  {100 * sum(r['usd'] for r in some) / (total or 1):4.0f}%  {max(r['memory'] for r in some) / 1000:5.0f}k  {prompt}"
+        )
 
 
 def asked():
@@ -566,6 +690,12 @@ def asked():
     ask.add_argument("--until", help="a date or time in --zone")
     ask.add_argument(
         "--zone", default="UTC", help="for days and hours, such as America/Los_Angeles"
+    )
+    ask.add_argument(
+        "--runs",
+        type=int,
+        metavar="N",
+        help="with --session: only the last N scheduled runs in the time and what they answered",
     )
     ask.add_argument(
         "--big",
@@ -749,24 +879,33 @@ def check(said, zone, pool, window, price_file, local):
     return 1 if unpriced else 0
 
 
+def without_prices(said, zone):
+    """Does what needs no prices: --sent, --watch and --runs. Returns whether that was asked."""
+    if said.sent:
+        now = datetime.now(timezone.utc).timestamp()
+        mark_told(os.path.expanduser(said.told), sent_of(said.sent), now)
+        return True
+    if not said.watch and not said.runs:
+        return False
+    since, until, _ = window_of(said, zone)
+    if said.watch:
+        begun = datetime.fromisoformat(since + "+00:00").timestamp()
+        watch(begun if said.since else None)
+    else:
+        chat = session_folder(said.session) + ".jsonl"
+        print_runs(chat, since, until, zone, said.runs)
+    return True
+
+
 def main():
     said = asked()
-    if said.sent:
-        mark_told(
-            os.path.expanduser(said.told),
-            sent_of(said.sent),
-            datetime.now(timezone.utc).timestamp(),
-        )
-        return 0
     zone = ZoneInfo(said.zone)
-    if said.watch:
-        since = datetime.fromisoformat(window_of(said, zone)[0] + "+00:00")
-        watch(since.timestamp() if said.since else None)
+    if without_prices(said, zone):
         return 0
+    since, until, end = window_of(said, zone)
     price_file = price_file_of()
     local = prices_from(price_file) if price_file else {}
     install(local)
-    since, until, end = window_of(said, zone)
     with Pool(
         min(4, os.cpu_count() or 1), initializer=install, initargs=(local,)
     ) as pool:
